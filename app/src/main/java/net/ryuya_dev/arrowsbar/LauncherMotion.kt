@@ -1,6 +1,13 @@
 package net.ryuya_dev.arrowsbar
 
+import android.app.ActivityManager
+import android.app.KeyguardManager
 import android.content.Context
+import android.content.Intent
+import android.os.PowerManager
+import android.view.InputEvent
+import android.view.MotionEvent
+import io.github.libxposed.api.XposedInterface
 import android.database.ContentObserver
 import android.graphics.Matrix
 import android.graphics.Rect
@@ -22,6 +29,9 @@ import net.ryuya_dev.arrowsbar.hook.HookCallback.MethodHookParam
 import net.ryuya_dev.arrowsbar.hook.Hooks
 import net.ryuya_dev.arrowsbar.hook.Reflect
 
+/** 同一描画内ではホームの確定した座標を直接のサーフェス操作より優先する。 */
+internal enum class MotionSource { SURFACE, SIMULATOR, OVERVIEW, APPLIER }
+
 /** FjHome の変換結果だけを読み取り、対象アプリの画像や名前は送信しない。 */
 internal class LauncherMotion(
     private val context: Context,
@@ -31,12 +41,26 @@ internal class LauncherMotion(
     private val main = Handler(Looper.getMainLooper())
     private val worker = BackgroundExecutors.serial("ArrowsBarMotionConfig")
     private val handles = mutableListOf<HookCallback.Unhook>()
-    private var endpoint: IBinder? = null
+    @Volatile private var endpoint: IBinder? = null
     private var revision = 0
-    private var retired = false
+    @Volatile private var retired = false
     private var last: MotionFrame? = null
+    private var lastSource = MotionSource.SURFACE
     private var session = 0L
-    private val timeout = Runnable { finish() }
+    private val surfaces = LauncherSurfaces(main, this)
+    private var overview: LauncherOverview? = null
+    private var touching = false
+    private var deadline = 0L
+    private val timeout = Runnable { checkTimeout() }
+    private val heartbeat = Runnable { runHeartbeat() }
+    private val pendingRect = RectF()
+    private var pendingTask = -1
+    private var pendingSource = MotionSource.SURFACE
+    private var pendingLayer = 0
+    private var pendingAlpha = 0f
+    private var pendingRadius = 0f
+    private var pendingOpening = false
+    private val flush = Runnable { runCatching { publish() }.onFailure(::fail) }
     private val retry = Runnable { refresh() }
     private val observer = object : ContentObserver(main) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
@@ -72,7 +96,14 @@ internal class LauncherMotion(
                             guard.arm()
                             optional(::installSimulator)
                             optional(::installTransactions)
+                            optional { surfaces.install(targetType, handles) }
+                            optional {
+                                val cards = LauncherOverview(loader, this)
+                                handles += cards.install()
+                                overview = cards
+                            }
                             check(handles.isNotEmpty()) { "No FjHome motion path" }
+                            optional(::installGesture)
                         }.onFailure(::fail)
                     }
                 }
@@ -108,17 +139,50 @@ internal class LauncherMotion(
 
     private val targetType by lazy { type("android.view.RemoteAnimationTarget") }
 
-    private fun task(target: Any): Int? {
+    fun connected() = endpoint != null && !retired
+
+    private val activityType = runCatching {
+        ActivityManager.RunningTaskInfo::class.java.getField("topActivityType")
+    }.getOrNull()
+
+    fun task(target: Any): Int? {
         val id = Reflect.getIntField(target, "taskId")
         if (id < 0) return null
         val config = Reflect.getObjectField(target, "windowConfiguration") ?: return null
-        return id.takeUnless { Reflect.callMethod(config, "getActivityType") == 2 }
+        if (Reflect.callMethod(config, "getActivityType") == 2) return null
+        val info = Reflect.getObjectField(target, "taskInfo") as? ActivityManager.RunningTaskInfo
+        if (info != null) {
+            val type = activityType?.getInt(info) ?: 0
+            if (type == 2 || (type == 0 && info.baseIntent?.hasCategory(Intent.CATEGORY_HOME) == true)) return null
+        }
+        return id
+    }
+
+    /** 割り込みで入力が消費される前に接触の有無だけを記録する。 */
+    private fun installGesture() {
+        val service = type("com.android.quickstep.TouchInteractionService")
+        val input = service.getDeclaredMethod("onInputEvent", InputEvent::class.java)
+        handles += Hooks.hook(input, object : HookCallback() {
+            override fun intercept(chain: XposedInterface.Chain): Any? {
+                if (Looper.myLooper() === main.looper && connected()) {
+                    when ((chain.getArg(0) as? MotionEvent)?.actionMasked) {
+                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> touching = true
+                        MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
+                            touching = false
+                            if (last?.interactive == true && last?.overview == false) arm(false)
+                        }
+                    }
+                }
+                return chain.proceed()
+            }
+        }, priority = 10000)
     }
 
     private fun installSimulator() {
         val simulator = type(Names.SIMULATOR)
         val params = type(Names.TRANSFORM)
         val bounds = simulator.checked("getCurrentRect", RectF::class.java)
+        val matrix = runCatching { simulator.checked("getCurrentMatrix", Matrix::class.java) }.getOrNull()
         val radius = simulator.checked("getCurrentCornerRadius", java.lang.Float.TYPE)
         val alpha = params.checked("getTargetAlpha", java.lang.Float.TYPE)
         val build = simulator.checked("onBuildTargetParams", Void.TYPE, type(Names.PROPERTIES), targetType, params)
@@ -128,12 +192,15 @@ internal class LauncherMotion(
             val opening = Reflect.getIntField(target, "mode") == 0
             val rect = bounds.invoke(call.thisObject) as? RectF ?: return@observe
             val opacity = alpha.invoke(call.args[2]) as Float
-            val corner = radius.invoke(call.thisObject) as Float
-            send(id, opening, rect, opacity, corner, interactive = !opening)
+            val localRadius = radius.invoke(call.thisObject) as Float
+            val corner = (matrix?.invoke(call.thisObject) as? Matrix)?.mapRadius(localRadius) ?: localRadius
+            offer(id, opening, rect, opacity, corner, MotionSource.SIMULATOR)
         }
     }
 
-    private class Transform(val task: Int) {
+    private class Transform {
+        var task = -1
+        var layer = 0
         val matrix = Matrix()
         val crop = RectF()
         var alpha = 1f
@@ -141,8 +208,10 @@ internal class LauncherMotion(
         var hasMatrix = false
     }
 
+    // scheduleApply 後は送信用の矩形へコピー済みなので、次回の行列と矩形を再利用できる。
+    private val recycled = ArrayDeque<Transform>()
     private val openingTasks = WeakHashMap<SurfaceControl, Int>()
-    private val transactions = WeakHashMap<Any, Transform>()
+    private val transactions = WeakHashMap<Any, ArrayList<Transform>>()
     private val properties = WeakHashMap<Any, Transform>()
 
     /** 各アニメーションの対象配列からアプリのレイヤーだけを対応付ける。 */
@@ -172,11 +241,21 @@ internal class LauncherMotion(
             })
         }
         observe(tx.checked("forSurface", props, SurfaceControl::class.java)) { call ->
-            val id = openingTasks[call.args[0]] ?: return@observe
+            val leash = call.args[0] as? SurfaceControl ?: return@observe
+            val id = openingTasks[leash] ?: return@observe
             val owner = call.thisObject ?: return@observe
             val surface = call.getResult() ?: return@observe
-            val transform = transactions[owner]?.takeIf { it.task == id } ?: Transform(id)
-            transactions[owner] = transform
+            val transforms = transactions.getOrPut(owner) { ArrayList(2) }
+            val transform = transforms.firstOrNull { it.task == id }
+                ?: (recycled.removeLastOrNull() ?: Transform()).also {
+                    it.task = id
+                    it.layer = surfaces.layer(leash)
+                    it.hasMatrix = false
+                    it.crop.setEmpty()
+                    it.alpha = 1f
+                    it.radius = 0f
+                    transforms.add(it)
+                }
             properties[surface] = transform
         }
         observe(props.checked("setMatrix", props, Matrix::class.java)) {
@@ -196,29 +275,119 @@ internal class LauncherMotion(
             properties[it.thisObject]?.radius = it.args[0] as Float
         }
         observe(type(Names.APPLIER).checked("scheduleApply", Void.TYPE, tx)) {
-            val transform = transactions.remove(it.args[0]) ?: return@observe
-            if (transform.hasMatrix && !transform.crop.isEmpty) {
+            val transforms = transactions.remove(it.args[0]) ?: return@observe
+            for (transform in transforms) {
+                if (recycled.size < 4) recycled.addLast(transform)
+                if (!transform.hasMatrix || transform.crop.isEmpty) continue
                 transform.matrix.mapRect(transform.crop)
-                send(transform.task, true, transform.crop, transform.alpha,
-                    transform.matrix.mapRadius(transform.radius), interactive = false)
+                offer(transform.task, true, transform.crop, transform.alpha,
+                    transform.matrix.mapRadius(transform.radius), MotionSource.APPLIER, transform.layer)
             }
         }
     }
 
-    private fun send(id: Int, opening: Boolean, rect: RectF, alpha: Float, radius: Float, interactive: Boolean) {
+    fun follows(task: Int) = if (pendingTask >= 0) pendingTask == task else last?.taskId == task
+
+    fun hidden() {
+        if (pendingTask >= 0 && pendingSource == MotionSource.OVERVIEW) return
+        if (pendingTask >= 0 || last?.overview != true) finish()
+    }
+
+    fun endOverview() {
+        if (pendingTask < 0 && last?.overview == true) finish()
+    }
+
+    /** 同じメインループの描画処理をまとめ、低優先度の二重通知を防ぐ。 */
+    fun offer(id: Int, opening: Boolean, rect: RectF, alpha: Float, radius: Float,
+              source: MotionSource, layer: Int = 0) {
+        if (!connected() || id < 0 || rect.isEmpty || alpha <= .01f) return
+        // 別のメッセージで同時刻に到着した下位の通知も破棄する。
+        if (source == MotionSource.SURFACE && lastSource > source &&
+            last?.taskId == id && last?.time == SystemClock.uptimeMillis()) return
+        if (pendingTask >= 0) {
+            if (!MotionProgress.replaces(pendingTask, pendingSource, pendingLayer, id, source, layer)) return
+        } else main.post(flush)
+        pendingTask = id
+        pendingSource = source
+        pendingLayer = layer
+        pendingOpening = opening
+        pendingRect.set(rect)
+        pendingAlpha = alpha
+        pendingRadius = radius
+    }
+
+    private fun publish() {
+        val id = pendingTask
+        pendingTask = -1
+        if (!connected() || id < 0) return
         val now = SystemClock.uptimeMillis()
-        val previous = last
-        if (previous == null || previous.taskId != id || previous.opening != opening) {
-            session = maxOf(session + 1, SystemClock.elapsedRealtimeNanos())
-        }
-        val frame = MotionFrame(session, now, opening, id, interactive, false, rect.left, rect.top,
-            rect.width(), rect.height(), alpha.coerceIn(0f, 1f), -1f, radius.coerceAtLeast(0f), false)
         val display = context.resources.displayMetrics
+        val width = display.widthPixels.toFloat()
+        val ratio = pendingRect.width() / width
+        val previous = last?.takeIf { it.taskId == id }
+        val card = pendingSource == MotionSource.OVERVIEW
+        val priorRatio = previous?.width?.div(width) ?: Float.NaN
+        val opening = !card && MotionProgress.direction(priorRatio, ratio,
+            previous?.takeUnless { it.overview }?.opening ?: pendingOpening)
+        val reversed = previous != null && !previous.overview && previous.opening != opening
+        val interactive = card || touching || reversed
+        val remaining = if (opening && previous != null && !previous.overview)
+            MotionProgress.remainingMs(priorRatio, ratio, now - previous.time) else -1f
+        if (previous == null) session = maxOf(session + 1, SystemClock.elapsedRealtimeNanos())
+        val frame = MotionFrame(session, now, opening, id, interactive, card, pendingRect.left, pendingRect.top,
+            pendingRect.width(), pendingRect.height(), pendingAlpha.coerceIn(0f, 1f),
+            remaining, pendingRadius.coerceAtLeast(0f), false)
         if (!frame.valid(display.widthPixels, display.heightPixels, now)) return
         transmit(frame)
         last = frame
-        main.removeCallbacks(timeout)
-        main.postDelayed(timeout, 120)
+        lastSource = pendingSource
+        arm(card || touching)
+    }
+
+    private fun arm(hold: Boolean) {
+        main.removeCallbacks(heartbeat)
+        if (hold) {
+            main.removeCallbacks(timeout)
+            deadline = 0L
+            main.postDelayed(heartbeat, 75)
+        } else {
+            val first = deadline == 0L
+            deadline = SystemClock.uptimeMillis() + 120
+            if (first) main.postAtTime(timeout, deadline)
+        }
+    }
+
+    private fun checkTimeout() {
+        if (deadline == 0L) return
+        if (SystemClock.uptimeMillis() < deadline) main.postAtTime(timeout, deadline)
+        else finish()
+    }
+
+    private fun runHeartbeat() {
+        val frame = last ?: return
+        if (!connected() || !frame.interactive) return
+        worker.execute {
+            val available = runCatching {
+                context.getSystemService(PowerManager::class.java)?.isInteractive == true &&
+                    context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
+            }.getOrDefault(false)
+            main.post {
+                if (frame !== last || !connected() || pendingTask >= 0 || deadline != 0L) return@post
+                if (!available) {
+                    touching = false
+                    finish()
+                } else if (frame.overview) {
+                    if (overview?.refresh() != true) finish()
+                } else if (touching) {
+                    runCatching {
+                        val pulse = frame.copy(time = SystemClock.uptimeMillis(), remainingMs = -1f)
+                        transmit(pulse)
+                        last = pulse
+                        arm(true)
+                    }.onFailure(::fail)
+                } else finish()
+            }
+        }
     }
 
     private fun transmit(frame: MotionFrame) {
@@ -233,6 +402,10 @@ internal class LauncherMotion(
     }
 
     private fun finish() {
+        pendingTask = -1
+        deadline = 0L
+        main.removeCallbacks(flush)
+        main.removeCallbacks(heartbeat)
         main.removeCallbacks(timeout)
         val frame = last ?: return
         last = null
@@ -247,6 +420,10 @@ internal class LauncherMotion(
         transactions.clear()
         properties.clear()
         openingTasks.clear()
+        recycled.clear()
+        surfaces.clear()
+        overview = null
+        touching = false
         guard.disarm()
     }
 

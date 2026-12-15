@@ -5,7 +5,7 @@ import kotlin.math.pow
 
 /** 線形化した sRGB からコントラストを判定する。 */
 object Contrast {
-    @JvmStatic /* Source-over composition in the sRGB buffer, before converting to relative luminance. */
+    @JvmStatic /* 相対輝度への変換前に sRGB 上で前景色を重ねる。 */
     fun over(background: Int, foreground: Int, alpha: Int): Int {
         val inverse: Int = 255 - alpha
         val red: Int =

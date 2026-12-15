@@ -40,10 +40,11 @@ object Hooks {
         checkNotNull(framework) { "Modern hook framework not attached" }
 
     @JvmStatic
-    fun hook(method: Executable, callback: HookCallback): HookCallback.Unhook =
+    fun hook(method: Executable, callback: HookCallback, priority: Int? = null): HookCallback.Unhook =
         HookCallback.Unhook(
             api()
                 .hook(method)
+                .apply { if (priority != null) setPriority(priority) }
                 .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
                 .setId("arrows-${ids.incrementAndGet()}")
                 .intercept { chain ->

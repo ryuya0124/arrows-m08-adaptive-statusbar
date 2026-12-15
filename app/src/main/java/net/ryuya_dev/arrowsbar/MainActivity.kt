@@ -9,45 +9,37 @@ import android.os.Looper
 import android.widget.CompoundButton
 import android.widget.LinearLayout
 import android.widget.LinearLayout.LayoutParams
-import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.app.AppCompatDelegate
-import androidx.core.content.edit
-import androidx.core.os.LocaleListCompat
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat.Type
-import com.google.android.material.R as Material
-import com.google.android.material.appbar.MaterialToolbar
-import com.google.android.material.button.MaterialButton
-import com.google.android.material.card.MaterialCardView
-import com.google.android.material.color.MaterialColors
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.materialswitch.MaterialSwitch
-import com.google.android.material.slider.Slider
-import com.google.android.material.textview.MaterialTextView
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.LocaleManager
+import android.os.LocaleList
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.Switch
+import android.widget.TextView
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var ui: SettingsViews
     private lateinit var pages: SettingsTabs
     private lateinit var colors: LinearLayout
     private var adjustments: LinearLayout? = null
-    private lateinit var master: MaterialSwitch
-    private lateinit var masterNote: MaterialTextView
-    private lateinit var masterCard: MaterialCardView
+    private lateinit var master: Switch
+    private lateinit var masterNote: TextView
+    private lateinit var masterCard: LinearLayout
     private var lastMasterState: Pair<Boolean, Boolean>? = null
     private val masterListener = CompoundButton.OnCheckedChangeListener { _, checked ->
         val allowed = checked && !protectionBlocked()
         prefs.edit { putBoolean("enabled", allowed) }
         refreshStatus()
     }
-    private lateinit var statusSummary: MaterialTextView
-    private lateinit var details: MaterialTextView
-    private lateinit var guardSummary: MaterialTextView
-    private lateinit var guardResetControl: MaterialButton
+    private lateinit var statusSummary: TextView
+    private lateinit var details: TextView
+    private lateinit var guardSummary: TextView
+    private lateinit var guardResetControl: Button
     private var guardResetting = false
     private val handler = Handler(Looper.getMainLooper())
     private val refresh = object : Runnable {
@@ -64,20 +56,14 @@ class MainActivity : AppCompatActivity() {
             prefs.edit { putBoolean("enabled", false) }
             intent.removeExtra("disable")
         }
-        ui = SettingsViews(this, prefs, state)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val palette = prepareTheme()
+        ui = SettingsViews(this, prefs, state, palette)
         val root = ui.column()
-        setContentView(root)
-        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
-            val area = insets.getInsets(Type.systemBars() or Type.displayCutout())
-            view.setPadding(area.left, area.top, area.right, area.bottom)
-            insets
-        }
-        ViewCompat.requestApplyInsets(root)
-        val toolbar = MaterialToolbar(this).apply { setTitle(R.string.app_name) }
+        content(root)
+        val toolbar = toolbar(palette, R.string.app_name)
         root.addView(toolbar, LayoutParams(-1, ui.dp(56)))
         addMaster(root)
-        pages = SettingsTabs(this, root, state)
+        pages = SettingsTabs(this, root, state, palette)
         colors = pages.page(R.string.tab_colors)
         addColorOptions()
         val display = pages.page(R.string.tab_adjustments)
@@ -94,10 +80,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun addMaster(parent: LinearLayout) {
         val content = ui.card(parent, master = true)
-        masterCard = content.parent as MaterialCardView
+        masterCard = content
         master = ui.switch(content, R.string.enabled).apply {
             id = R.id.module_enabled
-            setTextAppearance(Material.style.TextAppearance_Material3_TitleMedium)
+            textSize = 17f
         }
         masterNote = ui.note(content, singleLine = true).apply { id = R.id.module_note }
         master.setOnCheckedChangeListener(masterListener)
@@ -113,17 +99,17 @@ class MainActivity : AppCompatActivity() {
         master.isChecked = active
         master.setOnCheckedChangeListener(masterListener)
         val background = when {
-            blocked -> Material.attr.colorErrorContainer
-            active -> Material.attr.colorPrimaryContainer
-            else -> Material.attr.colorSurfaceContainerHigh
+            blocked -> ui.palette.errorContainer
+            active -> ui.palette.primaryContainer
+            else -> ui.palette.surfaceContainerHigh
         }
         val foreground = when {
-            blocked -> Material.attr.colorOnErrorContainer
-            active -> Material.attr.colorOnPrimaryContainer
-            else -> Material.attr.colorOnSurface
+            blocked -> ui.palette.onErrorContainer
+            active -> ui.palette.onPrimaryContainer
+            else -> ui.palette.onSurface
         }
-        masterCard.setCardBackgroundColor(MaterialColors.getColor(masterCard, background))
-        val textColor = MaterialColors.getColor(masterCard, foreground)
+        masterCard.background = ui.palette.shape(background, 20)
+        val textColor = foreground
         master.setTextColor(textColor)
         masterNote.setTextColor(textColor)
         masterNote.setText(when {
@@ -139,10 +125,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun addColorOptions() {
         val style = ui.card(colors, R.string.color_style)
-        val preview = MaterialCardView(this).apply {
-            radius = ui.dp(20).toFloat()
-            cardElevation = 0f
-            strokeWidth = 0
+        val preview = FrameLayout(this).apply {
+            background = ui.palette.shape(ui.palette.surfaceContainerHigh, 20)
+            clipToOutline = true
             isFocusable = true
             contentDescription = getString(R.string.open_pattern)
             setOnClickListener { openPattern() }
@@ -200,23 +185,13 @@ class MainActivity : AppCompatActivity() {
         val duration = ui.heading(content, R.string.fade_duration, small = true)
         duration.id = R.id.fade_duration_value
         duration.text = getString(R.string.fade_duration_value, fade)
-        val fadeSlider = Slider(this).apply {
-            id = R.id.fade_duration_slider
-            isSaveEnabled = false
-            contentDescription = getString(R.string.fade_duration)
-            valueFrom = 0f
-            valueTo = ColorFade.MAX_DURATION_MS.toFloat()
-            stepSize = ColorFade.STEP_MS.toFloat()
-            value = fade.toFloat()
-            setLabelFormatter { getString(R.string.fade_milliseconds, it.roundToInt()) }
-            addOnChangeListener { _, value, fromUser ->
-                fade = value.roundToInt()
-                duration.text = getString(R.string.fade_duration_value, fade)
-                if (fromUser) prefs.edit { putInt("fade_ms", fade) }
-                updateSummary()
-            }
+        ui.slider(content, R.id.fade_duration_slider, R.string.fade_duration,
+            ColorFade.MAX_DURATION_MS, ColorFade.STEP_MS, fade) { value ->
+            fade = value
+            duration.text = getString(R.string.fade_duration_value, fade)
+            prefs.edit { putInt("fade_ms", fade) }
+            updateSummary()
         }
-        content.addView(fadeSlider)
         ui.note(content, R.string.fade_duration_note)
         ui.divider(content)
         ui.heading(content, R.string.frequency, small = true)
@@ -225,9 +200,8 @@ class MainActivity : AppCompatActivity() {
             val option = ui.chip(choices, getString(R.string.frequency_hz, hz))
             option.isChecked = hz == rate
         }
-        choices.setOnCheckedStateChangeListener { group, ids ->
-            val selected = ids.singleOrNull() ?: return@setOnCheckedStateChangeListener
-            rate = rates[group.indexOfChild(group.findViewById(selected))]
+        choices.selected = { index ->
+            rate = rates[index]
             prefs.edit { putInt("hz", rate) }
             updateSummary()
         }
@@ -240,21 +214,12 @@ class MainActivity : AppCompatActivity() {
         }
         val reduction = ui.heading(content, R.string.hysteresis, small = true)
         reduction.text = getString(R.string.hysteresis_value, suppression)
-        content.addView(Slider(this).apply {
-            id = R.id.hysteresis_slider
-            isSaveEnabled = false
-            contentDescription = getString(R.string.hysteresis)
-            valueFrom = 0f
-            valueTo = 50f
-            stepSize = 1f
-            value = suppression.toFloat()
-            addOnChangeListener { _, value, fromUser ->
-                suppression = value.roundToInt()
-                reduction.text = getString(R.string.hysteresis_value, suppression)
-                if (fromUser) prefs.edit { putFloat("hysteresis", value / 100f) }
-                updateSummary()
-            }
-        })
+        ui.slider(content, R.id.hysteresis_slider, R.string.hysteresis, 50, 1, suppression) { value ->
+            suppression = value
+            reduction.text = getString(R.string.hysteresis_value, suppression)
+            prefs.edit { putFloat("hysteresis", value / 100f) }
+            updateSummary()
+        }
     }
 
     private fun addBattery(parent: LinearLayout) {
@@ -295,16 +260,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun addStatus(parent: LinearLayout) {
         val status = ui.card(parent, R.string.status)
-        statusSummary = MaterialTextView(this).apply {
+        statusSummary = TextView(this).apply {
             id = R.id.status_summary
-            setTextAppearance(Material.style.TextAppearance_Material3_BodyLarge)
+            textSize = 16f
+            setTextColor(ui.palette.onSurface)
         }
         status.addView(statusSummary)
         ui.note(status, R.string.experimental_note)
         ui.divider(status)
         val log = ui.section(status, R.string.status_details, R.id.status_details_toggle, R.id.status_details_content)
-        details = MaterialTextView(this).apply {
-            setTextAppearance(Material.style.TextAppearance_Material3_BodyMedium)
+        details = TextView(this).apply {
+            textSize = 14f
+            setTextColor(ui.palette.onSurface)
             setTextIsSelectable(true)
         }
         log.addView(details, LayoutParams(-1, -2))
@@ -365,26 +332,30 @@ class MainActivity : AppCompatActivity() {
         ui.divider(settings)
         val tags = listOf("", "ja", "en")
         val names = listOf(getString(R.string.system_default), "日本語", "English")
-        val current = AppCompatDelegate.getApplicationLocales().toLanguageTags()
+        val locales = getSystemService(LocaleManager::class.java)
+        val current = locales.applicationLocales.toLanguageTags()
         ui.dropdown(settings, R.string.language, names, tags.indexOf(current).coerceAtLeast(0)) { index ->
-            AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tags[index]))
+            locales.applicationLocales = LocaleList.forLanguageTags(tags[index])
         }
         ui.divider(settings)
         ui.heading(settings, R.string.theme, small = true)
-        val themes = listOf(
-            AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM,
-            AppCompatDelegate.MODE_NIGHT_NO,
-            AppCompatDelegate.MODE_NIGHT_YES,
-        )
+        val themes = listOf(-1, 1, 2)
         ui.segments(
             settings, R.id.ui_theme, listOf(R.string.theme_auto, R.string.light, R.string.dark),
             themes.indexOf(prefs.getInt("ui_theme", themes.first())).coerceAtLeast(0),
         ) { index ->
             prefs.edit { putInt("ui_theme", themes[index]) }
-            AppCompatDelegate.setDefaultNightMode(themes[index])
+            recreate()
         }
         ui.divider(settings)
-        settings.addView(materialYouSetting(), -1, -2)
+        ui.switch(settings, R.string.material_you).apply {
+            isChecked = ui.palette.dynamic
+            setOnCheckedChangeListener { _, checked ->
+                getSharedPreferences("app_ui", MODE_PRIVATE).edit { putBoolean("dynamic", checked) }
+                recreate()
+            }
+        }
+        ui.note(settings, R.string.material_you_description)
 
         val about = ui.card(parent, R.string.about_title)
         ui.note(about).text = getString(R.string.version, BuildConfig.VERSION_NAME)
@@ -438,7 +409,7 @@ class MainActivity : AppCompatActivity() {
                                     GuardResetOutcome.SCHEDULED_MANUAL_RESTART -> R.string.guard_reset_scheduled
                                     GuardResetOutcome.SAVE_FAILED -> R.string.guard_reload_failed
                                 }
-                            MaterialAlertDialogBuilder(this)
+                            AlertDialog.Builder(this)
                                 .setTitle(getString(R.string.guard_title))
                                 .setMessage(getString(messageRes))
                                 .setPositiveButton(getString(R.string.close), null)
@@ -477,7 +448,7 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread(
                         Runnable {
                             if (!isFinishing() && !isDestroyed())
-                                MaterialAlertDialogBuilder(this)
+                                AlertDialog.Builder(this)
                                     .setTitle(getString(R.string.root_status))
                                     .setMessage(message)
                                     .setPositiveButton(getString(R.string.close), null)

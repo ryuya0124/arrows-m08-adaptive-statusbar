@@ -7,141 +7,64 @@ import android.graphics.Paint
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
-import android.view.View.OnClickListener
+import android.app.Activity
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.view.ContextThemeWrapper
-import androidx.core.view.OnApplyWindowInsetsListener
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsCompat.Type
-import com.google.android.material.button.MaterialButton
-import com.google.android.material.card.MaterialCardView
-import com.google.android.material.chip.Chip
-import com.google.android.material.chip.ChipGroup
-import com.google.android.material.chip.ChipGroup.OnCheckedStateChangeListener
-import com.google.android.material.color.MaterialColors
-import com.google.android.material.textview.MaterialTextView
+import android.widget.ScrollView
+import android.view.WindowInsets.Type
 import kotlin.jvm.JvmField
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.round
 
-/** 背景はバーまで広げ、操作部分はシステム領域との重なりを避ける。 */
-class PatternActivity : AppCompatActivity() {
-    private var pattern: PatternActivity.Pattern? = null
-    private var choices: ChipGroup? = null
-    private val ids: IntArray = IntArray(5)
+/** 背景はバーまで広げ、操作部分だけに余白を設ける。 */
+class PatternActivity : Activity() {
+    private lateinit var pattern: Pattern
+    private lateinit var choices: ChipFlow
 
-    public override fun onCreate(state: Bundle?) {
+    override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        WindowCompat.setDecorFitsSystemWindows(getWindow(), false)
+        val palette = prepareTheme()
+        val ui = SettingsViews(this, getSharedPreferences("config", MODE_PRIVATE), state, palette)
         val frame = FrameLayout(this)
         pattern = Pattern()
         frame.addView(pattern)
-        setContentView(frame)
-        val card = MaterialCardView(this)
-        card.setRadius(dp(28).toFloat())
-        card.setStrokeWidth(0)
-        card.setCardBackgroundColor(
-            MaterialColors.getColor(card, com.google.android.material.R.attr.colorSurfaceContainer)
-        )
-        val width = min(getResources().getDisplayMetrics().widthPixels - dp(32), dp(560))
-        val position =
-            android.widget.FrameLayout.LayoutParams(
-                width,
-                -2,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-            )
-        frame.addView(card, position)
-        ViewCompat.setOnApplyWindowInsetsListener(
-            frame,
-            OnApplyWindowInsetsListener { view: View?, insets: WindowInsetsCompat? ->
-                val safe = insets!!.getInsets(Type.systemBars() or Type.displayCutout())
-                position.setMargins(
-                    safe.left + dp(16),
-                    safe.top + dp(16),
-                    safe.right + dp(16),
-                    safe.bottom + dp(16),
-                )
-                card.setLayoutParams(position)
-                insets!!
-            },
-        )
-        val content = LinearLayout(this)
-        content.setOrientation(LinearLayout.VERTICAL)
-        content.setPadding(dp(20), dp(16), dp(20), dp(12))
-        card.addView(content)
-        val title = MaterialTextView(this)
-        title.setText(getString(R.string.pattern_title))
-        title.setTextAppearance(
-            com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
-        )
-        content.addView(title)
-        val info = MaterialTextView(this)
-        info.setText(getString(R.string.pattern_body))
-        info.setTextAppearance(
-            com.google.android.material.R.style.TextAppearance_Material3_BodyMedium
-        )
-        info.setTextColor(
-            MaterialColors.getColor(info, com.google.android.material.R.attr.colorOnSurfaceVariant)
-        )
-        info.setPadding(0, dp(4), 0, dp(12))
-        content.addView(info)
-        choices = ChipGroup(this)
-        choices!!.setSingleSelection(true)
-        choices!!.setSelectionRequired(true)
-        choices!!.setChipSpacingHorizontal(dp(8))
-        choices!!.setChipSpacingVertical(dp(4))
-        content.addView(choices, android.widget.LinearLayout.LayoutParams(-1, -2))
-        val labels =
-            arrayOf<String?>(
-                getString(R.string.white),
-                getString(R.string.black),
-                getString(R.string.split),
-                getString(R.string.stripes),
-                getString(R.string.moving),
-            )
-        for (i in labels.indices) {
-            val button = Chip(this)
-            ids[i] = View.generateViewId()
-            button.setId(ids[i])
-            button.setText(labels[i])
-            button.setCheckable(true)
-            button.setEnsureMinTouchTargetSize(true)
-            choices!!.addView(button)
+        val card = ScrollView(this).apply {
+            background = palette.shape(palette.surfaceContainerHigh, 28)
+            clipToOutline = true
         }
-        choices!!.setOnCheckedStateChangeListener(
-            OnCheckedStateChangeListener { group: ChipGroup?, checked: MutableList<Int?>? ->
-                if (checked!!.isEmpty()) return@OnCheckedStateChangeListener
-                for (i in ids.indices) if (ids[i] == checked!!.get(0)) {
-                    pattern!!.mode = i
-                    pattern!!.invalidate()
-                }
-            }
-        )
-        val back = MaterialButton(ContextThemeWrapper(this, R.style.TonalActionTheme))
-        back.setText(getString(R.string.back_settings))
-        back.setOnClickListener(OnClickListener { view: View? -> finish() })
-        content.addView(back)
-        select(getIntent())
+        val position = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+        frame.addView(card, position)
+        frame.setOnApplyWindowInsetsListener { view, insets ->
+            val safe = insets.getInsets(Type.systemBars() or Type.displayCutout())
+            position.setMargins(safe.left + dp(16), safe.top + dp(16), safe.right + dp(16), safe.bottom + dp(16))
+            position.width = minOf(dp(560), (view.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) -
+                position.leftMargin - position.rightMargin).coerceAtLeast(1)
+            card.layoutParams = position
+            insets
+        }
+        val body = ui.column()
+        body.setPadding(dp(20), dp(16), dp(20), dp(12))
+        card.addView(body)
+        ui.heading(body, R.string.pattern_title)
+        ui.note(body, R.string.pattern_body)
+        choices = ui.chips(body, single = true)
+        for (label in listOf(R.string.white, R.string.black, R.string.split, R.string.stripes, R.string.moving))
+            ui.chip(choices, getString(label))
+        choices.selected = { index ->
+            pattern.mode = index
+            pattern.invalidate()
+        }
+        ui.button(body, R.string.back_settings) { finish() }
+        setContentView(frame)
+        choices.select((state?.getInt("pattern") ?: intent.getIntExtra("pattern", 0)).coerceIn(0, 4))
     }
 
-    private fun dp(value: Int): Int {
-        return Math.round(value * getResources().getDisplayMetrics().density)
+    override fun onSaveInstanceState(out: Bundle) {
+        out.putInt("pattern", pattern.mode)
+        super.onSaveInstanceState(out)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        select(intent)
-    }
-
-    private fun select(intent: Intent) {
-        val mode = max(0, min(4, intent.getIntExtra("pattern", 0)))
-        choices!!.check(ids[mode])
+        choices.select(intent.getIntExtra("pattern", 0).coerceIn(0, 4))
     }
 
     private inner class Pattern : View(this@PatternActivity) {

@@ -28,6 +28,16 @@ Turn off the main switch to restore the original appearance. If crash protection
 - **Status** provides diagnostics, a copy button, test backgrounds, logging and crash protection reset.
 - **Information** includes startup preparation, Material You, automatic/light/dark themes, system/Japanese/English language selection and a license catalog.
 
+## App transitions and recent apps
+
+Turn on **Follow app opening and closing** under **Display & motion**. The status bar moves and scales with the window during stock FjHome launches, home swipes and recent-app switches. It clips to the rounded corners and adapts the clock and icons to the background under the moving bar. The bar fades out as a card shrinks and returns when it expands.
+
+[FjHomeTweaks](https://github.com/ryuya0124/arrows-m08-fjhome-tweaks) works without extra configuration. Tracking follows interrupted launches, swipe reversals and the frontmost visible app during a two-task switch. In the recent-apps view, tracking covers single-task cards.
+
+## Footprint
+
+The settings app uses Android framework widgets for a Material 3 design with Material You wallpaper colors. Its only direct runtime dependencies are libxposed service and DexKit. Once a color transition settles, unchanged backgrounds, items and settings allow the engine to skip color analysis and UI updates.
+
 ## Limitations
 
 Adaptive colors operate on the primary display in its natural portrait orientation. Capture pauses while locked or asleep. Secure layers and protected content are excluded, and detected secure screens restore native colors. Saving diagnostic images explicitly enables writing a background crop to the SystemUI cache. FjHome sends only numeric frame data such as position and opacity.

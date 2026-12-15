@@ -14,8 +14,6 @@ object Startup {
         )
             return
         if (fromBoot && !BootSettings.enabled(context)) return
-        context.getSharedPreferences("config", Context.MODE_PRIVATE)
-        ArrowsBarApplication.applyTheme(context)
         context.getContentResolver().notifyChange(ConfigProvider.URI!!, null)
     }
 }

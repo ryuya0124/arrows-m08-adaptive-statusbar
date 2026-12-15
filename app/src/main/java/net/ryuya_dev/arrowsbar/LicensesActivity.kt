@@ -17,27 +17,19 @@ import android.widget.LinearLayout
 import android.widget.LinearLayout.LayoutParams
 import android.widget.ListView
 import android.widget.Toast
-import androidx.activity.OnBackPressedCallback
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.graphics.ColorUtils
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat.Type
-import com.google.android.material.R.attr as Attr
-import com.google.android.material.R.style as Style
-import com.google.android.material.appbar.MaterialToolbar
-import com.google.android.material.card.MaterialCardView
-import com.google.android.material.chip.Chip
-import com.google.android.material.color.MaterialColors
-import com.google.android.material.divider.MaterialDivider
-import com.google.android.material.tabs.TabLayout
-import com.google.android.material.textfield.TextInputEditText
-import com.google.android.material.textfield.TextInputLayout
-import com.google.android.material.textview.MaterialTextView
+import android.app.Activity
+import android.view.WindowInsets.Type
+import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.TextView
+import android.widget.Toolbar
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 
-class LicensesActivity : AppCompatActivity() {
+class LicensesActivity : Activity() {
+    private lateinit var palette: ThemePalette
     private lateinit var root: LinearLayout
-    private lateinit var toolbar: MaterialToolbar
+    private lateinit var toolbar: Toolbar
     private lateinit var entries: List<LicenseEntry>
     private var catalog: ListView? = null
     private var detail: SettingsTabs? = null
@@ -46,15 +38,13 @@ class LicensesActivity : AppCompatActivity() {
     private var first = 0
     private var offset = 0
 
-    private val detailBack = object : OnBackPressedCallback(false) {
-        override fun handleOnBackPressed() = showCatalog()
-    }
+    private val detailBack = OnBackInvokedCallback { showCatalog() }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
+        palette = prepareTheme()
         val frame = FrameLayout(this)
-        val surface = MaterialColors.getColor(frame, Attr.colorSurface)
+        val surface = palette.surface
         frame.setBackgroundColor(surface)
         root = column()
         frame.addView(root, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL))
@@ -65,26 +55,11 @@ class LicensesActivity : AppCompatActivity() {
                 root.layoutParams = root.layoutParams.apply { this.width = width }
             }
         }
-        ViewCompat.setOnApplyWindowInsetsListener(frame) { view, insets ->
-            val safe = insets.getInsets(Type.systemBars() or Type.displayCutout() or Type.ime())
-            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
-            insets
-        }
-        setContentView(frame)
-        WindowCompat.getInsetsController(window, frame).apply {
-            val light = ColorUtils.calculateLuminance(surface) > 0.5
-            isAppearanceLightStatusBars = light
-            isAppearanceLightNavigationBars = light
-        }
-        ViewCompat.requestApplyInsets(frame)
-        toolbar = MaterialToolbar(this).apply {
-            setBackgroundColor(surface)
-            setNavigationIcon(androidx.appcompat.R.drawable.abc_ic_ab_back_material)
-            setNavigationContentDescription(R.string.legal_back)
-            setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
+        content(frame, ime = true)
+        toolbar = toolbar(palette, R.string.legal_title) {
+            if (selected != null && !intent.hasExtra("library")) showCatalog() else finish()
         }
         root.addView(toolbar, -1, -2)
-        onBackPressedDispatcher.addCallback(this, detailBack)
         entries = runCatching {
             parseLicenses(getString(R.string.app_name), getString(R.string.legal_distribution_notices)) { path ->
                 assets.open(path).bufferedReader().use { it.readText() }
@@ -120,7 +95,7 @@ class LicensesActivity : AppCompatActivity() {
     }
 
     private fun showCatalog() {
-        detailBack.isEnabled = false
+        if (selected != null) onBackInvokedDispatcher.unregisterOnBackInvokedCallback(detailBack)
         selected = null
         detail = null
         root.removeViews(1, root.childCount - 1)
@@ -142,14 +117,18 @@ class LicensesActivity : AppCompatActivity() {
         list.emptyView = empty
         list.adapter = rows
         if (entries.size >= 4) {
-            val field = TextInputLayout(this).apply {
-                boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_NONE
-                isHintEnabled = false
-                background = rounded(Attr.colorSurfaceContainerHigh, 28)
-                setStartIconDrawable(android.R.drawable.ic_menu_search)
-                endIconMode = TextInputLayout.END_ICON_CLEAR_TEXT
+            val field = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                background = palette.shape(palette.surfaceContainerHigh, 28)
+                setPadding(dp(16), 0, dp(4), 0)
             }
-            val input = TextInputEditText(field.context).apply {
+            val input = EditText(this).apply {
+                setTextColor(palette.onSurface)
+                setHintTextColor(palette.onSurfaceVariant)
+                setCompoundDrawablesRelativeWithIntrinsicBounds(
+                    context.getDrawable(android.R.drawable.ic_menu_search)?.apply { setTint(palette.onSurfaceVariant) },
+                    null, null, null)
+                compoundDrawablePadding = dp(8)
                 id = R.id.license_search
                 background = null
                 minHeight = dp(56)
@@ -169,7 +148,14 @@ class LicensesActivity : AppCompatActivity() {
                     }
                 })
             }
-            field.addView(input, -1, -2)
+            field.addView(input, LayoutParams(0, -2, 1f))
+            field.addView(ImageButton(this).apply {
+                setImageResource(android.R.drawable.ic_menu_close_clear_cancel)
+                setColorFilter(palette.onSurfaceVariant)
+                contentDescription = getString(R.string.clear_search)
+                background = palette.ripple(palette.shape(android.graphics.Color.TRANSPARENT, 24))
+                setOnClickListener { input.text.clear() }
+            }, dp(48), dp(48))
             root.addView(field, LayoutParams(-1, -2).apply { setMargins(dp(16), 0, dp(16), dp(4)) })
         }
         root.addView(empty, LayoutParams(-1, 0, 1f))
@@ -196,8 +182,8 @@ class LicensesActivity : AppCompatActivity() {
             val group = column()
             if (start) {
                 val title = if (item.isApp) R.string.catalog_app else R.string.catalog_libraries
-                group.addView(label(getString(title), Style.TextAppearance_Material3_TitleSmall,
-                    androidx.appcompat.R.attr.colorPrimary).apply {
+                group.addView(label(getString(title), 15,
+                    palette.primary).apply {
                     isAccessibilityHeading = true
                     setPadding(dp(8), dp(18), dp(8), dp(8))
                 })
@@ -216,16 +202,14 @@ class LicensesActivity : AppCompatActivity() {
             val card = card(20).apply {
                 val top = if (start) dp(20).toFloat() else 0f
                 val bottom = if (end) dp(20).toFloat() else 0f
-                shapeAppearanceModel = shapeAppearanceModel.toBuilder()
-                    .setTopLeftCornerSize(top).setTopRightCornerSize(top)
-                    .setBottomLeftCornerSize(bottom).setBottomRightCornerSize(bottom).build()
+                background = palette.ripple(palette.shape(palette.surfaceContainerLow, 0).apply {
+                    cornerRadii = floatArrayOf(top, top, top, top, bottom, bottom, bottom, bottom)
+                })
                 setOnClickListener { showDetail(item, null) }
                 addView(column().apply {
                     addView(row, -1, -2)
-                    if (!end) addView(MaterialDivider(context).apply {
-                        dividerInsetStart = dp(16)
-                        dividerInsetEnd = dp(16)
-                    }, -1, -2)
+                    if (!end) addView(View(context).apply { setBackgroundColor(palette.outlineVariant) },
+                        LayoutParams(-1, dp(1)).apply { setMargins(dp(16), 0, dp(16), 0) })
                 }, -1, -2)
             }
             group.addView(card, -1, -2)
@@ -237,23 +221,23 @@ class LicensesActivity : AppCompatActivity() {
 
     private fun metadata(item: LicenseEntry, detail: Boolean): LinearLayout {
         val body = column()
-        val titleStyle = if (detail) Style.TextAppearance_Material3_TitleLarge
-            else Style.TextAppearance_Material3_TitleMedium
-        body.addView(label(item.title, titleStyle, Attr.colorOnSurface))
+        val titleStyle = if (detail) 22
+            else 17
+        body.addView(label(item.title, titleStyle, palette.onSurface))
         val meta = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        val ink = if (detail) Attr.colorOnPrimaryContainer else Attr.colorOnSecondaryContainer
-        meta.addView(label(item.license, Style.TextAppearance_Material3_LabelSmall, ink).apply {
-            background = rounded(if (detail) Attr.colorPrimaryContainer else Attr.colorSecondaryContainer, 999)
+        val ink = if (detail) palette.onPrimaryContainer else palette.onSecondaryContainer
+        meta.addView(label(item.license, 12, ink).apply {
+            background = palette.shape(if (detail) palette.primaryContainer else palette.secondaryContainer, 999)
             setPadding(dp(8), dp(2), dp(8), dp(2))
         }, -2, -2)
         if (item.version.isNotBlank()) {
-            meta.addView(label(item.version, Style.TextAppearance_Material3_BodySmall).apply {
+            meta.addView(label(item.version, 13).apply {
                 setPaddingRelative(dp(8), 0, 0, 0)
             })
         }
         body.addView(meta, LayoutParams(-1, -2).apply { topMargin = dp(6) })
         if (detail && !item.isApp) {
-            body.addView(label(item.id, Style.TextAppearance_Material3_BodySmall).apply {
+            body.addView(label(item.id, 13).apply {
                 setPadding(0, dp(8), 0, 0)
             })
             if (item.reference) body.addView(label(getString(R.string.legal_reference_only)))
@@ -265,14 +249,15 @@ class LicensesActivity : AppCompatActivity() {
         rememberPosition()
         catalog = null
         selected = item
-        detailBack.isEnabled = !intent.hasExtra("library")
-        WindowCompat.getInsetsController(window, root).hide(Type.ime())
+        if (!intent.hasExtra("library")) onBackInvokedDispatcher.registerOnBackInvokedCallback(
+            OnBackInvokedDispatcher.PRIORITY_DEFAULT, detailBack)
+        window.insetsController?.hide(Type.ime())
         root.removeViews(1, root.childCount - 1)
         toolbar.title = item.title
         toolbar.menu.add(android.R.string.copy).apply {
             setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
             setOnMenuItemClickListener {
-                val text = if (detail?.tabs?.selectedTabPosition == 1) item.notice else item.body
+                val text = if (detail?.selectedTabPosition == 1) item.notice else item.body
                 getSystemService(ClipboardManager::class.java)?.let { clipboard ->
                     clipboard.setPrimaryClip(ClipData.newPlainText(item.title, text))
                     Toast.makeText(this@LicensesActivity, R.string.catalog_copied, Toast.LENGTH_SHORT).show()
@@ -280,7 +265,7 @@ class LicensesActivity : AppCompatActivity() {
                 true
             }
         }
-        val pages = SettingsTabs(this, root, state)
+        val pages = SettingsTabs(this, root, state, palette)
         detail = pages
         fun addPage(title: Int, value: String) {
             val page = pages.page(title, maximumWidthDp = 704)
@@ -294,36 +279,14 @@ class LicensesActivity : AppCompatActivity() {
             pages.tabs.visibility = View.GONE
         } else {
             addPage(R.string.legal_notices, item.notice)
-            pages.tabs.setSelectedTabIndicatorColor(android.graphics.Color.TRANSPARENT)
-            for (index in 0..1) {
-                val tab = requireNotNull(pages.tabs.getTabAt(index))
-                tab.customView = Chip(this, null, Attr.chipStyle).apply {
-                    text = tab.text
-                    isCheckable = true
-                    isChecked = index == 0
-                    isClickable = false
-                    isFocusable = false
-                }
-            }
-            pages.tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
-                override fun onTabSelected(tab: TabLayout.Tab) {
-                    (tab.customView as Chip).isChecked = true
-                }
-                override fun onTabUnselected(tab: TabLayout.Tab) {
-                    (tab.customView as Chip).isChecked = false
-                }
-                override fun onTabReselected(tab: TabLayout.Tab) {}
-            })
         }
         pages.restore()
     }
 
-    private fun readerCard(value: String, isLicense: Boolean): MaterialCardView = card(16).apply {
-        setCardBackgroundColor(color(Attr.colorSurfaceContainerLowest))
-        strokeWidth = dp(1)
-        strokeColor = color(Attr.colorOutlineVariant)
-        setContentPadding(dp(16), dp(16), dp(16), dp(16))
-        addView(label(value, ink = Attr.colorOnSurface).apply {
+    private fun readerCard(value: String, isLicense: Boolean) = card(16).apply {
+        background = palette.shape(palette.surface, 16, palette.outlineVariant)
+        setPadding(dp(16), dp(16), dp(16), dp(16))
+        addView(label(value, ink = palette.onSurface).apply {
             if (isLicense) id = R.id.license_text
             setTextIsSelectable(true)
             textSize = 14f
@@ -332,31 +295,20 @@ class LicensesActivity : AppCompatActivity() {
     }
 
     private fun metaCard(item: LicenseEntry) = card(20).apply {
-        setContentPadding(dp(16), dp(16), dp(16), dp(16))
+        setPadding(dp(16), dp(16), dp(16), dp(16))
         addView(metadata(item, true), -1, -2)
     }
 
-    private fun card(corners: Int) = MaterialCardView(this).apply {
-        radius = dp(corners).toFloat()
-        cardElevation = 0f
-        strokeWidth = 0
-        setCardBackgroundColor(color(Attr.colorSurfaceContainerLow))
+    private fun card(corners: Int) = FrameLayout(this).apply {
+        background = palette.shape(palette.surfaceContainerLow, corners)
     }
 
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-    private fun label(value: String, style: Int = Style.TextAppearance_Material3_BodyMedium,
-                      ink: Int = Attr.colorOnSurfaceVariant) = MaterialTextView(this).apply {
-        setTextAppearance(style)
-        setTextColor(color(ink))
-        text = value
-    }
-
-    private fun rounded(ink: Int, corners: Int) = GradientDrawable().apply {
-        setColor(color(ink))
-        cornerRadius = dp(corners).toFloat()
-    }
-
-    private fun color(attr: Int) = MaterialColors.getColor(root, attr)
-    private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
+    private fun label(value: String, size: Int = 14, ink: Int = palette.onSurfaceVariant) =
+        TextView(this).apply {
+            textSize = size.toFloat()
+            setTextColor(ink)
+            text = value
+        }
 }

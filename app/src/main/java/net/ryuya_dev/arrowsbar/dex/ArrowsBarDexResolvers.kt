@@ -20,6 +20,8 @@ internal object ArrowsBarDexResolvers {
     const val TRANSACTION = "com.android.quickstep.util.SurfaceTransaction"
     const val PROPERTIES = "$TRANSACTION\$SurfaceProperties"
     const val APPLIER = "com.android.quickstep.util.SurfaceTransactionApplier"
+    const val RECENTS = "com.android.quickstep.views.RecentsView"
+    const val TASK_VIEW = "com.android.quickstep.views.TaskView"
     const val TARGETS = "com.android.quickstep.RemoteAnimationTargets"
     private const val FRAME = "android.widget.FrameLayout"
     private const val LIST = "java.util.ArrayList"
@@ -42,7 +44,7 @@ internal object ArrowsBarDexResolvers {
         )
         val scanners = if (context.packageName == "com.android.systemui") mapOf(
             "sysui_core" to ::core, "sysui_notification_icons" to ::icons, "sysui_battery" to ::battery,
-        ) else mapOf("fjhome_motion" to ::motion)
+        ) else mapOf("fjhome_motion" to ::motion, "fjhome_overview" to ::overview)
         val cached = scanners.keys.associateWith { DexFeatureCache.readCachedFeature(it, target) }
         val misses = scanners.filterKeys { cached[it] == null }
         val known = cached.values.mapNotNull { it?.bindings }
@@ -226,6 +228,36 @@ internal object ArrowsBarDexResolvers {
         field("mPluggedIn", level?.writes(meter, "boolean")?.singleOrNull())
     }
 
+    /** 履歴のページ取得と単一タスクの画像・識別子の組を別の機能として解決する。 */
+    private fun overview(bridge: DexKitBridge) = Bindings().apply {
+        val task = bridge.findClass { matcher {
+            superClass(FRAME)
+            addMethod { paramCount(0); returnType("int[]") }
+            addMethod { paramCount(0); returnType("$VIEW[]") }
+            addMethod { paramTypes("android.graphics.Rect"); returnType("void") }
+        } }.singleOrNull() ?: return@apply
+        bind("task_view_class", TASK_VIEW, task)
+        method("getTaskIds", task.candidates("int[]").singleOrNull())
+        method("getSnapshotViews", task.candidates("$VIEW[]").singleOrNull())
+        val recents = bridge.findClass { matcher {
+            addMethod { name("dispatchDraw"); paramTypes("android.graphics.Canvas"); returnType("void") }
+            addMethod { paramCount(0); returnType(task.name) }
+            addMethod { paramTypes("int"); returnType(task.name) }
+        } }.singleOrNull() ?: return@apply
+        bind("recents_view_class", RECENTS, recents)
+        val getters = recents.candidates(task.name)
+        method("getCurrentPageTaskView", getters.singleOrNull { it.calls("getCurrentPage") &&
+            it.invokes.any { call -> call.returnTypeName == task.name && call.paramTypeNames == listOf("int") }
+        })
+        method("getTaskViewNearestToCenterOfScreen", getters.singleOrNull { it.calls("getPageNearestToCenterOfScreen") })
+        val enabled = recents.candidates("void", "boolean").singleOrNull {
+            it.calls("setRotationWatcherEnabled") && it.calls("updateTaskStackListenerState")
+        }
+        field("mOverviewStateEnabled", enabled?.writes(recents, "boolean")?.singleOrNull())
+        val params = task.fields.singleOrNull { it.typeName == "com.android.quickstep.FullscreenDrawParams" }
+        field("thumbnailFullscreenParams", params)
+    }
+
     private fun motion(bridge: DexKitBridge) = Bindings().apply {
         val params = bridge.findClass { matcher { usingStrings("targetAlpha") } }.singleOrNull { c ->
             c.candidates("float").size >= 2 && c.methods.any { it.paramCount == 1 && it.returnTypeName != "void" }
@@ -275,6 +307,7 @@ internal object ArrowsBarDexResolvers {
                 it.className == simulator.name && it.returnTypeName == "android.graphics.RectF"
             }
         })
+        method("getCurrentMatrix", simulator.candidates("android.graphics.Matrix").singleOrNull())
         val radius = simulator.candidates("float").singleOrNull { build?.calls(it.name) == true }
         method("getCurrentCornerRadius", radius)
         // 進捗とアルファは FloatProperty のアクセサーから参照される。残る取得メソッドが角丸。

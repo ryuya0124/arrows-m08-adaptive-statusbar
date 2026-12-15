@@ -45,7 +45,7 @@ abstract class HookCallback {
     }
 
     @Throws(Throwable::class)
-    fun intercept(chain: XposedInterface.Chain): Any? {
+    open fun intercept(chain: XposedInterface.Chain): Any? {
         val param =
             MethodHookParam().apply {
                 method = chain.executable

@@ -93,6 +93,7 @@ internal object AutomaticColorGrouping {
         var characters: Boolean = false
             private set
 
+        val pending get() = pendingSince >= 0
         private var pendingSince = -1L
         private var changedAt = Long.MIN_VALUE
 

@@ -1,98 +1,48 @@
 package net.ryuya_dev.arrowsbar
 
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.view.View
-import android.view.View.OnClickListener
-import android.widget.LinearLayout
+import android.view.Gravity
+import android.widget.ImageView
 import android.widget.LinearLayout.LayoutParams
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.OnApplyWindowInsetsListener
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsCompat.Type
-import androidx.core.widget.NestedScrollView
-import com.google.android.material.appbar.MaterialToolbar
-import com.google.android.material.button.MaterialButton
-import com.google.android.material.imageview.ShapeableImageView
-import com.google.android.material.textview.MaterialTextView
-import kotlin.math.round
+import android.widget.ScrollView
+import android.widget.TextView
 
-class AboutActivity : AppCompatActivity() {
-    public override fun onCreate(state: Bundle?) {
+class AboutActivity : Activity() {
+    override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        WindowCompat.setDecorFitsSystemWindows(getWindow(), false)
-        val root = LinearLayout(this)
-        root.setOrientation(LinearLayout.VERTICAL)
-        setContentView(root)
-        ViewCompat.setOnApplyWindowInsetsListener(
-            root,
-            OnApplyWindowInsetsListener { view: View?, insets: WindowInsetsCompat? ->
-                val safe = insets!!.getInsets(Type.systemBars() or Type.displayCutout())
-                view!!.setPadding(safe.left, safe.top, safe.right, safe.bottom)
-                insets!!
-            },
-        )
-        val toolbar = MaterialToolbar(this)
-        toolbar.setTitle(R.string.about)
-        toolbar.setNavigationIcon(androidx.appcompat.R.drawable.abc_ic_ab_back_material)
-        toolbar.setNavigationContentDescription(R.string.back)
-        toolbar.setNavigationOnClickListener(OnClickListener { v: View? -> finish() })
-        root.addView(toolbar, LayoutParams(-1, dp(64)))
-        val scroll = NestedScrollView(this)
+        val palette = prepareTheme()
+        val ui = SettingsViews(this, getSharedPreferences("config", MODE_PRIVATE), state, palette)
+        val root = ui.column()
+        content(root)
+        root.addView(toolbar(palette, R.string.about) { finish() })
+        val scroll = ScrollView(this)
         root.addView(scroll, LayoutParams(-1, 0, 1f))
-        val content = LinearLayout(this)
-        content.setOrientation(LinearLayout.VERTICAL)
-        content.setPadding(dp(24), dp(24), dp(24), dp(24))
-        scroll.addView(content)
-        val icon = ShapeableImageView(this)
-        icon.setImageResource(R.mipmap.ic_launcher)
-        icon.setContentDescription(getString(R.string.app_name))
-        content.addView(icon, LayoutParams(dp(96), dp(96)))
-        val name = MaterialTextView(this)
-        name.setText(R.string.app_name)
-        name.setTextAppearance(
-            com.google.android.material.R.style.TextAppearance_Material3_HeadlineSmall
-        )
-        content.addView(name)
-        val version = MaterialTextView(this)
-        version.setText(getString(R.string.version, BuildConfig.VERSION_NAME))
-        content.addView(version)
-        addButton(
-            content,
-            R.string.source,
-            Runnable {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(AboutActivity.SOURCE_URL)))
-            },
-        )
-        addButton(
-            content,
-            R.string.project_license,
-            Runnable {
-                startActivity(
-                    Intent(this, LicensesActivity::class.java).putExtra("library", "project")
-                )
-            },
-        )
-        addButton(
-            content,
-            R.string.open_source,
-            Runnable { startActivity(Intent(this, LicensesActivity::class.java)) },
-        )
-        addButton(content, R.string.back, Runnable { this.finish() })
-    }
-
-    private fun dp(n: Int): Int {
-        return Math.round(n * getResources().getDisplayMetrics().density)
-    }
-
-    private fun addButton(parent: LinearLayout, label: Int, action: Runnable) {
-        val button = MaterialButton(this)
-        button.setText(label)
-        button.setOnClickListener(OnClickListener { view: View? -> action.run() })
-        parent.addView(button, LayoutParams(-1, -2))
+        val body = ui.column().apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+        }
+        scroll.addView(body)
+        body.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) }, dp(96), dp(96))
+        body.addView(TextView(this).apply {
+            textSize = 24f
+            gravity = Gravity.CENTER
+            setTextColor(palette.onSurface)
+            setText(R.string.app_name)
+        })
+        ui.note(body).apply {
+            gravity = Gravity.CENTER
+            text = getString(R.string.version, BuildConfig.VERSION_NAME)
+            setPadding(0, dp(4), 0, dp(18))
+        }
+        ui.button(body, R.string.source) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(SOURCE_URL))) }
+        ui.button(body, R.string.project_license) {
+            startActivity(Intent(this, LicensesActivity::class.java).putExtra("library", "project"))
+        }
+        ui.button(body, R.string.open_source) { startActivity(Intent(this, LicensesActivity::class.java)) }
+        ui.button(body, R.string.back) { finish() }
     }
 
     companion object {

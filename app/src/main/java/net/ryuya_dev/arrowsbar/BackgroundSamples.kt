@@ -6,6 +6,16 @@ import kotlin.math.sqrt
 
 /** 不透明な背景ピクセルだけを判定に利用する。 */
 object BackgroundSamples {
+    /** 同時に参照される文字ごとに領域を分け、前回と同じ標本数なら再利用する。 */
+    class Buffers {
+        private val slots = ArrayList<DoubleArray>()
+        fun acquire(index: Int, size: Int): DoubleArray {
+            while (slots.size <= index) slots.add(DoubleArray(0))
+            if (slots[index].size != size) slots[index] = DoubleArray(size)
+            return slots[index]
+        }
+    }
+
     @JvmStatic
     fun read(
         pixels: IntArray,
@@ -15,7 +25,9 @@ object BackgroundSamples {
         top: Int,
         right: Int,
         bottom: Int,
-    ): DoubleArray? {
+        buffers: Buffers? = null,
+        slot: Int = 0,
+    ): DoubleArray {
         require(!(width <= 0 || height <= 0 || width.toLong() * height != pixels.size.toLong())) {
             "Invalid background buffer"
         }
@@ -27,7 +39,7 @@ object BackgroundSamples {
         val step = max(1, (sqrt(area / 256.0)).toInt())
         val columns = (right - left - 1) / step + 1
         val rows = (bottom - top - 1) / step + 1
-        val values = DoubleArray(columns * rows)
+        val values = buffers?.acquire(slot, columns * rows) ?: DoubleArray(columns * rows)
         var count = 0
         var y: Int = top
         while (y < bottom) {

@@ -49,7 +49,6 @@
   <string name="power_note">30 Hzは実験的で負荷が増えます。消灯・ロック中は停止し、背景が変わらないときや省電力時は最大5 Hzに抑えます。高負荷時はさらに頻度を下げます。</string>
   <string name="fade_duration">フェード時間</string>
   <string name="fade_duration_value">フェード時間: %1$d ms</string>
-  <string name="fade_milliseconds">%1$d ms</string>
   <string name="fade_duration_note">0 msで即時切り替え。長くすると滑らかになりますが、反応は遅くなります。</string>
   <string name="guard_title">クラッシュ保護</string>
   <string name="guard_note">2分間に3回の異常終了、またはモジュールの処理エラーで動作を停止します。解除前に原因を確認してください。</string>
@@ -60,13 +59,11 @@
   <string name="guard_reset_scheduled">解除を予約しました。端末を再起動するか、対象のアプリを手動で再読み込みしてください。</string>
   <string name="guard_reload_failed">解除リクエストを保存できませんでした。もう一度お試しください。</string>
   <string name="motion_enabled">アプリの開閉に追従</string>
-  <string name="motion_note">FjHomeのアプリ起動とジェスチャーに追従します。VectorでFjHomeとSystemUIを有効にして再読み込みしてください。</string>
+  <string name="motion_note">FjHomeのアプリ開閉・履歴カードに追従します。VectorでFjHomeとSystemUIを有効にして再読み込みしてください。</string>
   <string name="tab_status">状態</string>
   <string name="tab_about">情報</string>
   <string name="legal_title">ライセンス</string>
-  <string name="legal_catalog_hint">項目を選んで詳細を表示</string>
   <string name="legal_search">ライブラリを検索</string>
-  <string name="legal_back">戻る</string>
   <string name="legal_license_text">ライセンス本文</string>
   <string name="legal_notices">著作権表示</string>
   <string name="legal_no_results">一致するライブラリがありません</string>

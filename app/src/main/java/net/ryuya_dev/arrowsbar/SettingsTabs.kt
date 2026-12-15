@@ -6,54 +6,32 @@ import android.view.View
 import android.view.ViewTreeObserver.OnGlobalLayoutListener
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import androidx.core.widget.NestedScrollView
-import com.google.android.material.tabs.TabLayout
-import com.google.android.material.tabs.TabLayout.OnTabSelectedListener
-import com.google.android.material.tabs.TabLayout.Tab
-import java.util.ArrayList
-import kotlin.math.max
-import kotlin.math.min
+import android.view.Gravity
+import android.widget.ScrollView
+import android.widget.TextView
 
 /** タブを固定し、各ページのスクロール位置を個別に復元する。 */
-class SettingsTabs
-constructor(
-    context: Context,
+internal class SettingsTabs(
+    private val context: Context,
     root: LinearLayout,
-    saved: Bundle?,
+    private val saved: Bundle?,
+    private val palette: ThemePalette,
 ) {
-    private val context: Context
-    @kotlin.jvm.JvmField val tabs: TabLayout
-    private val content: FrameLayout
-    private val pages = ArrayList<NestedScrollView>()
-    private val saved: Bundle?
+    val tabs = LinearLayout(context).apply { id = R.id.settings_tabs }
+    private val content = FrameLayout(context)
+    private val pages = ArrayList<ScrollView>()
     private val pendingScrolls = ArrayList<Int?>()
+    var selectedTabPosition = 0
+        private set
 
     init {
-        this.context = context
-        this.saved = saved
-        tabs = TabLayout(context)
-        tabs.setId(R.id.settings_tabs)
-        tabs.setTabMode(TabLayout.MODE_AUTO)
-        tabs.setTabIndicatorFullWidth(false)
-        root.addView(tabs, android.widget.LinearLayout.LayoutParams(-1, -2))
-        content = FrameLayout(context)
-        root.addView(content, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
-        tabs.addOnTabSelectedListener(
-            object : OnTabSelectedListener {
-                override fun onTabSelected(tab: Tab) {
-                    show(tab.getPosition())
-                }
-
-                override fun onTabUnselected(tab: Tab?) {}
-
-                override fun onTabReselected(tab: Tab?) {}
-            }
-        )
+        root.addView(tabs, LinearLayout.LayoutParams(-1, context.dp(56)))
+        root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
     }
 
     fun page(title: Int, maximumWidthDp: Int = 640): LinearLayout {
         val index = pages.size
-        val scroll = NestedScrollView(context)
+        val scroll = ScrollView(context)
         scroll.setFillViewport(true)
         val body = LinearLayout(context)
         body.setOrientation(LinearLayout.VERTICAL)
@@ -80,7 +58,23 @@ constructor(
         pendingScrolls.add(if (restoreY > 0) restoreY else null)
         content.addView(scroll, android.widget.FrameLayout.LayoutParams(-1, -1))
         scroll.setVisibility(if (index == 0) View.VISIBLE else View.GONE)
-        tabs.addTab(tabs.newTab().setText(title))
+        val tab = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isFocusable = true
+            background = palette.ripple(palette.shape(android.graphics.Color.TRANSPARENT, 12))
+            addView(TextView(context).apply {
+                gravity = Gravity.CENTER
+                textSize = 14f
+                minHeight = context.dp(48)
+                setText(title)
+                setPadding(context.dp(3), 0, context.dp(3), 0)
+            }, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(View(context).apply { background = palette.shape(palette.primary, 2) },
+                context.dp(34), context.dp(3))
+            setOnClickListener { show(index) }
+        }
+        tabs.addView(tab, LinearLayout.LayoutParams(0, -1, 1f))
         if (restoreY > 0) {
             scroll
                 .getViewTreeObserver()
@@ -101,21 +95,23 @@ constructor(
 
     fun restore() {
         val selected = if (saved == null) 0 else saved.getInt("selected_tab", 0)
-        val tab = tabs.getTabAt(max(0, min(selected, pages.size - 1)))
-        if (tab != null) tab.select()
+        show(selected.coerceIn(pages.indices))
     }
 
     fun save(out: Bundle) {
-        out.putInt("selected_tab", max(0, tabs.getSelectedTabPosition()))
-        for (i in pages.indices) out.putInt(
-            "page_scroll_" + i,
-            pendingScrolls[i] ?: pages[i].scrollY,
-        )
+        out.putInt("selected_tab", selectedTabPosition)
+        for (i in pages.indices) out.putInt("page_scroll_" + i, pendingScrolls[i] ?: pages[i].scrollY)
     }
 
     private fun show(index: Int) {
-        for (i in pages.indices) pages
-            .get(i)
-            .setVisibility(if (i == index) View.VISIBLE else View.GONE)
+        selectedTabPosition = index
+        for (i in pages.indices) {
+            val current = i == index
+            pages[i].visibility = if (current) View.VISIBLE else View.GONE
+            val tab = tabs.getChildAt(i) as LinearLayout
+            tab.isSelected = current
+            (tab.getChildAt(0) as TextView).setTextColor(if (current) palette.primary else palette.onSurfaceVariant)
+            tab.getChildAt(1).visibility = if (current) View.VISIBLE else View.INVISIBLE
+        }
     }
 }

@@ -102,6 +102,12 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
 
     private var leaves: MutableList<StatusBarMotion.Leaf?>? =
         java.util.List.of<StatusBarMotion.Leaf?>()
+    private val nativeAreas = java.util.IdentityHashMap<View, Rect>()
+    private var layoutChanged = true
+    private var collectedAt = 0L
+    private val layoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        layoutChanged = true
+    }
     private val origin: IntArray = IntArray(2)
     private var timing: MotionTiming? = null
     private var opacityScheduled: Boolean = false
@@ -139,6 +145,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
 
     init {
         this.root = root
+        root.addOnLayoutChangeListener(layoutListener)
         this.main = main
         this.motionChanged = motionChanged
         val windowType =
@@ -266,7 +273,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
             active = true
             colorSource = MotionPalette.Source.FROZEN
             motionChanged.accept(true)
-            if (leaves!!.isEmpty()) collectLeaves()
+            collectLeaves(SystemClock.elapsedRealtime())
             if (leaves!!.isEmpty()) {
                 cancel("no visible status bar content")
                 return
@@ -399,13 +406,16 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     fun prepare(now: Long) {
         if (!enabled || active || closed || failed || root.getAlpha() < .99f || !root.isShown())
             return
-        collectLeaves()
+        if (layoutChanged || now - collectedAt >= 1000L) collectLeaves(now)
         if (overlay == null && !preparingOverlay && !prepareFailed) {
             preparingOverlay = main.postDelayed(prepareOverlay, PREPARE_WINDOW_DELAY_MS)
         }
     }
 
-    private fun collectLeaves() {
+    private fun collectLeaves(now: Long) {
+        layoutChanged = false
+        collectedAt = now
+        nativeAreas.clear()
         root.getLocationOnScreen(origin)
         val next = ArrayList<StatusBarMotion.Leaf?>()
         collectLeaf(root, next)
@@ -428,6 +438,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
         val capsule = StatusBarElements.isCompoundIndicator(name, resource)
         if (
             capsule ||
+                BatteryAdapter.supports(view) ||
                 ModernTintAdapter.supports(view) ||
                 view is TextView ||
                 view is ImageView ||
@@ -443,6 +454,12 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
             bounds.roundOut(area)
             transform.postTranslate(-origin[0].toFloat(), -origin[1].toFloat())
             clip.offset(-origin[0], -origin[1])
+            nativeAreas[view] = area
+            // メーター全体を一度だけ描画し、配色にはアイコンと残量の独立した座標を使う。
+            if (BatteryAdapter.supports(view)) {
+                saveChildArea(BatteryAdapter.icon(view))
+                saveChildArea(BatteryAdapter.percent(view))
+            }
             result.add(StatusBarMotion.Leaf(view, transform, area, clip))
         } else {
             val group: ViewGroup? = view as ViewGroup?
@@ -450,16 +467,20 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
         }
     }
 
-    fun sourceViews(): MutableList<View?> {
-        val result = ArrayList<View?>(leaves!!.size)
-        for (leaf in leaves!!) if (leaf!!.view!!.isAttachedToWindow()) result.add(leaf!!.view)
-        return result
+    private fun saveChildArea(child: View?) {
+        if (child == null || !child.isShown) return
+        val area = Rect()
+        if (child.getGlobalVisibleRect(area)) nativeAreas[child] = area
     }
 
-    fun nativeArea(view: View?): Rect? {
-        for (leaf in leaves!!) if (leaf!!.view === view) return Rect(leaf!!.bounds)
-        return null
+    fun forEachSource(action: (View) -> Unit) {
+        for (leaf in leaves!!) {
+            val view = leaf?.view ?: continue
+            if (view.isAttachedToWindow) action(view)
+        }
     }
+
+    fun nativeArea(view: View): Rect? = nativeAreas[view]
 
     fun mappedArea(area: Rect): Rect? {
         val f = track.current()
@@ -487,9 +508,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
         return colorSource
     }
 
-    fun sampleCrop(): Rect? = Rect().let { if (sampleCrop(it)) it else null }
-
-/** SystemUI 内で本物のバーと操作を受け付けない一時描画を管理する。 */
+    /** 現在の配色元を画面内に切り詰める。 */
     fun sampleCrop(out: Rect): Boolean {
         val frame = track.current()
         if (!active || frame == null) return false
@@ -544,6 +563,8 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
         cancelPreparation()
         finish(reason)
         removeOverlay()
+        nativeAreas.clear()
+        layoutChanged = true
         leaves = java.util.List.of<StatusBarMotion.Leaf?>()
     }
 
@@ -615,6 +636,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
 
     fun close() {
         closed = true
+        root.removeOnLayoutChangeListener(layoutListener)
         stopObservingKeyguard()
         cancel("closed")
         main.removeCallbacks(drain)

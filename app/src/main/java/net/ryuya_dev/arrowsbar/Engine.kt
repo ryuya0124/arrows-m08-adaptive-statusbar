@@ -69,6 +69,14 @@ class Engine(root: View) {
         )
     private val capturePacing = CapturePacing()
     private val fadeGeometry = Rect()
+    private val currentArea = Rect()
+    private val textArea = Rect()
+    private val textPosition = IntArray(2)
+    private val sampleArea = Rect()
+    private val sampleBuffers = BackgroundSamples.Buffers()
+    private var analysisNumber = 0L
+    @Volatile private var settled: SettledFrame<Rect, Target?>? = null
+
     private data class DisplayAvailability(val canSample: Boolean, val powerSave: Boolean)
 
     @Volatile private var displayAvailability: DisplayAvailability? = null
@@ -211,6 +219,7 @@ class Engine(root: View) {
                 main,
                 Consumer { newBackground: Boolean? ->
                     epoch++
+                    settled = null
                     // 画面の切り替えは不透明度のフェードで行い、初回の配色に前の画面の色を混ぜない。
                     choreographer!!.removeFrameCallback(fadeFrame)
                     fadeScheduled = false
@@ -283,12 +292,7 @@ class Engine(root: View) {
                 var visible: Boolean =
                     root.isAttachedToWindow() && root.isShown() && root.getGlobalVisibleRect(crop)
                 if (moving) {
-                    val movingCrop = motion.sampleCrop()
-                    visible =
-                        root.isAttachedToWindow() &&
-                            movingCrop != null &&
-                            !motion.waitingForSurface()
-                    if (movingCrop != null) crop.set(movingCrop)
+                    visible = root.isAttachedToWindow && motion.sampleCrop(crop) && !motion.waitingForSurface()
                 }
                 var allowed: Boolean =
                     enabled &&
@@ -321,19 +325,12 @@ class Engine(root: View) {
                 var surfaces = arrayOfNulls<SurfaceControl>(0)
                 if (allowed) {
                     if (moving) {
-                        // 移動中はアイコンと残量が別々の描画要素になるため、親を一度だけ収集する。
-                        val meters = mutableSetOf<View>()
-                        for (view in motion.sourceViews()) {
-                            val parent = view?.parent as? View
-                            if (parent != null && BatteryAdapter.supports(parent)) {
-                                if (meters.add(parent)) collect(parent, targets)
-                            } else if (view != null) collect(view, targets)
-                        }
+                        motion.forEachSource { collect(it, targets) }
                         val mapped = ArrayList<Engine.Target?>()
                         for (target in targets) {
                             val area: Rect? =
                                 if (sampleWindow) motion.mappedArea(target!!.area!!)
-                                else Rect(target!!.area)
+                                else target!!.area
                             if (Rect.intersects(area!!, crop))
                                 mapped.add(
                                     Engine.Target(
@@ -346,7 +343,7 @@ class Engine(root: View) {
                                         target.autoPart?.let { part ->
                                             val mappedPart =
                                                 if (sampleWindow) motion.mappedArea(part.area)
-                                                else Rect(part.area)
+                                                else part.area
                                             mappedPart?.let { part.copy(area = it) }
                                         },
                                         target.dateAndTime,
@@ -371,7 +368,7 @@ class Engine(root: View) {
                 val run: Boolean = allowed
                 val display = if (run) checkNotNull(currentDisplay).displayId else 0
                 val rotation = if (run) checkNotNull(currentDisplay).rotation else 0
-                val settings = Bundle(config)
+                val settings = config
                 val revision: Int = configRevision
                 worker.execute(
                     Runnable {
@@ -444,6 +441,7 @@ class Engine(root: View) {
         val groupingChanged =
             ColorGrouping.fromPreference(config.getString(ColorGrouping.KEY)) !=
                 ColorGrouping.fromPreference(fresh.getString(ColorGrouping.KEY))
+        settled = null
         config = fresh
         configurationLoaded = true
         val enabled = fresh.getBoolean("enabled")
@@ -541,7 +539,6 @@ class Engine(root: View) {
         }
     }
 
-    @androidx.annotation.WorkerThread
     private fun process(
         now: Long,
         run: Boolean,
@@ -628,7 +625,18 @@ class Engine(root: View) {
                     val hash = framePixels.contentHashCode()
                     unchangedFrames = if (hash == frameHash) unchangedFrames + 1 else 0
                     frameHash = hash
+                    val prior = settled
+                    if (!protectedContent && prior?.matches(analysisNumber, hash, crop, targets,
+                            generation, paletteGeneration, revision, rotation) == true
+                    ) {
+                        lastMs = (SystemClock.elapsedRealtimeNanos() - start) / 1e6
+                        frames++
+                        errors = 0
+                        return
+                    }
+                    val number = ++analysisNumber
                     val plan = automaticPlan(targets, bmp.width, bmp.height, crop, settings, now)
+                    val pendingGrouping = automaticStates.values.any { it.pending }
                     val frameWidth = bmp.width
                     val frameHeight = bmp.height
                     val debug = settings.getBoolean("debug")
@@ -637,13 +645,13 @@ class Engine(root: View) {
                     val fixed = settings.getBoolean("fixed")
                     val activeTargets = plan.targets
                     val colors = IntArray(activeTargets.size)
-                    val details = StringBuilder()
+                    val details = if (debug) StringBuilder() else null
                     val nextPrevious = HashMap<String?, Int?>()
                     for (i in activeTargets.indices) {
                         val t = activeTargets.get(i)
                         val planned = plan.colors[t!!.key]
                         val values = if (planned == null || debug) {
-                            Engine.samples(framePixels, frameWidth, frameHeight, t.area, crop)
+                            samples(framePixels, frameWidth, frameHeight, t.area, crop, i)
                         } else null
                         var color = planned ?: Contrast.choose(
                             values!!, previous.getOrDefault(t.key, 0)!!, algorithm, hysteresis,
@@ -655,7 +663,7 @@ class Engine(root: View) {
                         if (debug) {
                             var avg: Double = 0.0
                             for (value in values!!) avg += value
-                            details
+                            details!!
                                 .append(t!!.key)
                                 .append(" L=")
                                 .append(String.format(Locale.US, "%.3f", avg / values!!.size))
@@ -677,10 +685,10 @@ class Engine(root: View) {
                             activeTargets.size)
                     main.post(
                         Runnable {
-                            val current = Rect()
+                            val current = currentArea
                             if (
                                 !closed &&
-                                    epoch == generation &&
+                                    epoch == generation && configRevision == revision && config === settings &&
                                     config.getBoolean("enabled") &&
                                     !stopped &&
                                     ((moving && motion.active()) ||
@@ -703,6 +711,7 @@ class Engine(root: View) {
                                         protectedContent = false
                                         motion.configure(config.getBoolean("motion", true))
                                     }
+                                    settled = null
                                     transition(
                                         activeTargets,
                                         colors,
@@ -710,6 +719,10 @@ class Engine(root: View) {
                                         generation,
                                         rotation,
                                     )
+                                    if (SettledFrame.canReuse(fadeTargets === activeTargets, fadeScheduled, pendingGrouping)) {
+                                        settled = SettledFrame(number, hash, crop, targets, generation,
+                                            paletteGeneration, revision, rotation)
+                                    }
                                 } catch (e: Throwable) {
                                     fail(e)
                                 }
@@ -733,6 +746,7 @@ class Engine(root: View) {
                     "Paused: screen off/locked, status bar hidden, or unsupported display/rotation"
             if (!run && !holdCapture) releaseCapture()
         } catch (t: Throwable) {
+            settled = null
             if (t is LayerCapture.ProtectedContentException) {
                 errors = 0
                 state = "Paused: protected content; standard status bar"
@@ -885,9 +899,14 @@ class Engine(root: View) {
     private fun addText(text: TextView, out: MutableList<Engine.Target?>, dateAndTime: Boolean) {
         val value = text.text.toString()
         val layout = text.layout ?: return
-        val visible = Rect()
+        val visible = textArea
         if (!area(text, visible)) return
-        val xy = IntArray(2)
+        if (settled != null) {
+            val styled = text.text as? Spanned
+            if (styled == null || styled.nextSpanTransition(-1, styled.length, BarSpan::class.java) == styled.length)
+                settled = null
+        }
+        val xy = textPosition
         if (motion.active()) {
             xy[0] = visible.left
             xy[1] = visible.top
@@ -902,7 +921,7 @@ class Engine(root: View) {
                     ->
                     val bounds = TextUnitBounds.measure(value, range, layout, text.paint)
                     bounds.offset(x, y)
-                    bounds.intersect(visible)
+                    if (!bounds.intersect(visible)) bounds.setEmpty()
                     AutoPart(bounds, range.start, range.end, "${key(text)}:part:${range.start}")
                 }
             else emptyList()
@@ -965,7 +984,9 @@ class Engine(root: View) {
             }
             if (!emitted.add(part.key)) continue
             val glyphs = groups.getValue(part.key)
-            val backgrounds = glyphs.map { samples(framePixels, width, height, it.area, crop)!! }
+            val backgrounds = glyphs.mapIndexed { index, glyph ->
+                samples(framePixels, width, height, glyph.area, crop, index)
+            }
             val analysis =
                 AutomaticColorGrouping.analyze(
                     backgrounds,
@@ -1214,6 +1235,7 @@ class Engine(root: View) {
     }
 
     private fun restore(reason: String? = "configuration or lifecycle") {
+        settled = null
         if (
             !originals.isEmpty() ||
                 !texts!!.isEmpty() ||
@@ -1297,6 +1319,7 @@ class Engine(root: View) {
     }
 
     private fun releaseCapture() {
+        settled = null
         if (capture != null) capture!!.close()
         capture = null
         framePixels = IntArray(0)
@@ -1325,24 +1348,18 @@ class Engine(root: View) {
         worker.shutdown()
     }
 
-    companion object {
-        @JvmStatic
-        private fun samples(
-            pixels: IntArray?,
-            width: Int,
-            height: Int,
-            area: Rect?,
-            crop: Rect,
-        ): DoubleArray? {
-            val r = Rect(area)
-            check(r.intersect(crop)) { "Target outside crop" }
-            val x0 = max(0, (r.left - crop.left) / 2)
-            val y0 = max(0, (r.top - crop.top) / 2)
-            val x1 = min(width, (r.right - crop.left + 1) / 2)
-            val y1 = min(height, (r.bottom - crop.top + 1) / 2)
-            return BackgroundSamples.read(pixels!!, width, height, x0, y0, x1, y1)
-        }
+    private fun samples(pixels: IntArray, width: Int, height: Int, area: Rect?, crop: Rect, slot: Int): DoubleArray {
+        val r = sampleArea
+        r.set(requireNotNull(area))
+        check(r.intersect(crop)) { "Target outside crop" }
+        val x0 = max(0, (r.left - crop.left) / 2)
+        val y0 = max(0, (r.top - crop.top) / 2)
+        val x1 = min(width, (r.right - crop.left + 1) / 2)
+        val y1 = min(height, (r.bottom - crop.top + 1) / 2)
+        return BackgroundSamples.read(pixels, width, height, x0, y0, x1, y1, sampleBuffers, slot)
+    }
 
+    companion object {
         @JvmStatic
         private fun id(v: View): String? {
             val rawId = v.getId()
