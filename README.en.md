@@ -1,4 +1,4 @@
-# Arrows Adaptive Bar
+# arrows Adaptive Bar
 
 [日本語](README.md)
 
@@ -14,7 +14,7 @@ The minimum SDK is 35. The capture code also supports the Android 17 API. Other 
 
 ## Installation
 
-1. Install the APK and enable Arrows Adaptive Bar in Vector.
+1. Install the APK and enable arrows Adaptive Bar in Vector.
 2. Select SystemUI and FjHome in the module scope. Reload both processes or restart the device.
 3. After the first unlock, open the settings app and turn on the main switch. DexKit discovery can take a while on first use or after an OS update.
 4. Check for a SystemUI response on the Status tab. Switch between test backgrounds in the developer tools to check the clock and icons.

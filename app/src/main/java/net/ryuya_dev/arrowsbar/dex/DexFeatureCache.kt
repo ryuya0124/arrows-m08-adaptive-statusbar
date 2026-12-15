@@ -72,10 +72,11 @@ object DexFeatureCache {
     fun resolveFeaturesBatch(
         scanners: Map<String, (DexKitBridge) -> Map<String, String>?>,
         target: TargetInfo,
+        current: () -> Boolean,
     ): Map<String, Map<String, String>> {
         check(android.os.Looper.myLooper() !== android.os.Looper.getMainLooper())
         val resolved = LinkedHashMap<String, Map<String, String>>()
-        if (scanners.isEmpty()) return resolved
+        if (!current() || scanners.isEmpty()) return resolved
 
         val apk = target.apkPath?.let(::File)?.takeIf { it.isFile && it.canRead() }
         if (apk == null) {
@@ -104,7 +105,7 @@ object DexFeatureCache {
             }
         }
 
-        if (missedFeatures.isEmpty()) return resolved
+        if (!current() || missedFeatures.isEmpty()) return resolved
 
         runCatching { ensureNativeLoaded() }
             .onFailure { error ->
@@ -117,10 +118,12 @@ object DexFeatureCache {
                 DexKitBridge.create(apk.path).use { bridge ->
                     bridge.setThreadNum(2)
                     for (featureId in missedFeatures) {
+                        if (!current()) break
                         val scanner = scanners[featureId] ?: continue
                         val key = cacheKeys[featureId] ?: continue
                         runCatching { scanner(bridge) }
                             .onSuccess { found ->
+                                if (!current()) return@onSuccess
                                 if (!found.isNullOrEmpty()) {
                                     val entry = CachedEntry(ready = true, bindings = found.toMap())
                                     memoryCache[key] = entry
@@ -149,7 +152,7 @@ object DexFeatureCache {
                 Log.e("ArrowsBarDex", "DEXKIT_BRIDGE_FAILED apk=${apk.path}", bridgeError)
             }
 
-        if (cacheFile != null && newDiskEntries.isNotEmpty()) {
+        if (current() && cacheFile != null && newDiskEntries.isNotEmpty()) {
             writeDiskEntries(cacheFile, newDiskEntries)
         }
 
@@ -280,12 +283,14 @@ object DexFeatureCache {
                             props.setProperty(k, encodeEntry(v))
                         }
                         val tempFile = File(parent, "${cacheFile.name}.${System.nanoTime()}.tmp")
-                        FileOutputStream(tempFile).use { fos ->
-                            props.store(fos, "ArrowsBar DexKit Cache")
-                            fos.flush()
-                            fos.fd.sync()
-                        }
-                        if (!tempFile.renameTo(cacheFile)) {
+                        try {
+                            FileOutputStream(tempFile).use { fos ->
+                                props.store(fos, "ArrowsBar DexKit Cache")
+                                fos.flush()
+                                fos.fd.sync()
+                            }
+                            check(tempFile.renameTo(cacheFile)) { "Cache replacement failed" }
+                        } finally {
                             tempFile.delete()
                         }
                     } finally {

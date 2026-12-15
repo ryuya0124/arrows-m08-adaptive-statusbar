@@ -1,5 +1,6 @@
 package net.ryuya_dev.arrowsbar.hook
 
+import net.ryuya_dev.arrowsbar.RuntimeHealthGuard
 import net.ryuya_dev.arrowsbar.dex.DexSymbols
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Executable
@@ -12,7 +13,8 @@ object Hooks {
     private val ids = AtomicLong()
     private val calls = ReentrantReadWriteLock()
     @Volatile private var retiresInPlace = false
-    @Volatile private var retired = false
+    @Volatile internal var retired = false
+        private set
 
     fun enableRetirement() { retiresInPlace = true }
 
@@ -48,13 +50,13 @@ object Hooks {
                 .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
                 .setId("arrows-${ids.incrementAndGet()}")
                 .intercept { chain ->
-                    if (!retiresInPlace) callback.intercept(chain)
-                    else if (retired) chain.proceed()
+                    if (retired || RuntimeHealthGuard.bypassed) chain.proceed()
+                    else if (!retiresInPlace) callback.intercept(chain)
                     else {
                         val lock = calls.readLock()
                         lock.lock()
                         try {
-                            if (retired) chain.proceed() else callback.intercept(chain)
+                            if (retired || RuntimeHealthGuard.bypassed) chain.proceed() else callback.intercept(chain)
                         } finally {
                             lock.unlock()
                         }

@@ -1,4 +1,4 @@
-# Arrows Adaptive Bar
+# arrows Adaptive Bar
 
 [English](README.en.md)
 
@@ -14,7 +14,7 @@ arrows Alpha（M08）のステータスバーを背景に合わせて白と黒�
 
 ## 導入手順
 
-1. APK をインストールし、Vector で Arrows Adaptive Bar を有効にします。
+1. APK をインストールし、Vector で arrows Adaptive Bar を有効にします。
 2. SystemUI と FjHome を対象に指定して、両プロセスを再読み込みするか端末を再起動します。
 3. 初回ロック解除後に設定アプリを開き、上部のスイッチをオンにします。初回や OS 更新後は DexKit の解析に時間がかかる場合があります。
 4. 「状態」で SystemUI からの応答を確認します。「開発・検証ツール」のテスト背景を切り替えると、時計とアイコンの色を確認できます。

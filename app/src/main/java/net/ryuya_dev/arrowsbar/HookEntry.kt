@@ -78,12 +78,20 @@ class HookEntry : XposedModule() {
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean = MainThreadReload.run(main) {
+        if (vector?.allowsHotReload() != true) return@run false
         val context = host ?: return@run false
-        if (preparing || engine?.readyForHotReload() == false || guard?.readyForHotReload() == false ||
+        // 初回解除の待機中は受信登録を引き継げない。実行中のワーカーは完了後に更新する。
+        if (waitingForUnlock || openingGuard || engine?.readyForHotReload() == false || guard?.readyForHotReload() == false ||
             launcher?.readyForHotReload() == false) return@run false
+        // ワーカー待機中に世代や検査結果が変わっていないことを解除直前にも確認する。
+        if (vector?.allowsHotReload() != true) return@run false
         if (!Hooks.stopDispatch { param.setSavedInstanceState(arrayOf(context, loader)) }) return@run false
-        teardown(true)
-        guard?.retire()
+        vector?.close()
+        vector = null
+        health?.close()
+        health = null
+        teardown()
+        optional { guard?.retire() }
         guard = null
         host = null
         true
@@ -93,12 +101,13 @@ class HookEntry : XposedModule() {
         val state = requireNotNull(param.savedInstanceState as? Array<*>)
         val context = state[0] as Context
         check(context.packageName == param.processName && param.processName in setOf(SYSTEM_UI, LAUNCHER))
-        onModuleLoaded(param)
-        check(MainThreadReload.run(main) {
+        val initialized = MainThreadReload.run(main) {
             param.oldHookHandles.forEach { it.unhook() }
-            initialize(context, state[1] as ClassLoader)
+            onModuleLoaded(param)
+            initialize(context, state[1] as ClassLoader, reloading = true)
             true
-        })
+        }
+        if (!initialized) log(5, "ArrowsModule", "ArrowsBar: main thread reload timed out")
     }
 
     companion object {
@@ -109,9 +118,13 @@ class HookEntry : XposedModule() {
         private var host: Context? = null
         private lateinit var loader: ClassLoader
         private var guard: CrashGuard? = null
+        private var openingGuard = false
         @Volatile private var engine: Engine? = null
         private var launcher: LauncherMotion? = null
-        private var preparing = false
+        private var health: RuntimeHealthGuard? = null
+        private var vector: VectorHostGate? = null
+        private var waitingForUnlock = false
+        @Volatile private var generation = 0L
         private val bootstrap = AtomicReference<HookCallback.Unhook?>()
         private val bootstrapHandled = AtomicBoolean()
 
@@ -119,34 +132,66 @@ class HookEntry : XposedModule() {
             bootstrap.getAndSet(null)?.let { optional(it::unhook) }
         }
 
-        private fun initialize(context: Context, classLoader: ClassLoader) {
+        private fun initialize(context: Context, classLoader: ClassLoader, reloading: Boolean = false) {
             if (Looper.myLooper() !== main.looper) {
-                main.post { initialize(context, classLoader) }
+                main.post { initialize(context, classLoader, reloading) }
                 return
             }
-            if (host != null) return
+            if (host != null || Hooks.retired) return
             host = context
             loader = classLoader
-            preparing = true
+            waitingForUnlock = true
             runCatching {
+                vector = VectorHostGate(context).also { it.start() }
                 FirstUnlockGate().run(context) {
-                    runCatching prepare@{
-                        val protection = CrashGuard.open(context, false)
-                        guard = protection
-                        if (!protection.allowsHooks()) {
-                            preparing = false
-                            return@prepare
+                    waitingForUnlock = false
+                    runCatching {
+                        val monitor = RuntimeHealthGuard(context, main, ::teardown) {
+                            vector?.refresh()
+                            prepare(context, reloading)
                         }
-                        ArrowsBarDexResolvers.prepare(context) {
-                            preparing = false
-                            runCatching {
-                                Hooks.enableRetirement()
-                                if (context.packageName == LAUNCHER) {
-                                    launcher = LauncherMotion(context, loader, protection)
-                                } else {
-                                    installSystemUi()
-                                }
+                        health = monitor
+                        monitor.start()
+                    }.onFailure(::stopHooks)
+                }
+            }.onFailure(::stopHooks)
+        }
+
+        private fun prepare(context: Context, reloading: Boolean) {
+            val request = ++generation
+            runCatching {
+                val protection = guard
+                if (protection == null) {
+                    if (openingGuard) return
+                    openingGuard = true
+                    // 保護履歴の取得には設定プロバイダーとシステムサービスへの問い合わせが必要。
+                    Thread({
+                        val opened = runCatching { CrashGuard.open(context, reloading = reloading) }
+                        main.post {
+                            openingGuard = false
+                            opened.onSuccess {
+                                guard = it
+                                if (!RuntimeHealthGuard.bypassed && !Hooks.retired) prepare(context, reloading)
                             }.onFailure(::stopHooks)
+                        }
+                    }, "ArrowsBarGuardOpen").start()
+                    return
+                }
+                if (!protection.allowsHooks()) {
+                    health?.close()
+                    health = null
+                    return
+                }
+                protection.arm()
+                ArrowsBarDexResolvers.prepare(context, {
+                    generation == request && !Hooks.retired && !RuntimeHealthGuard.bypassed
+                }) {
+                    runCatching {
+                        Hooks.enableRetirement()
+                        if (context.packageName == LAUNCHER) {
+                            launcher = LauncherMotion(context, loader, protection)
+                        } else {
+                            installSystemUi()
                         }
                     }.onFailure(::stopHooks)
                 }
@@ -185,7 +230,7 @@ class HookEntry : XposedModule() {
         }
 
         private fun watch(view: View) {
-            if (clockWatches.containsKey(view)) return
+            if (RuntimeHealthGuard.bypassed || clockWatches.containsKey(view)) return
             val watch = ClockWatch(view)
             clockWatches[view] = watch
             view.addOnAttachStateChangeListener(watch)
@@ -193,22 +238,28 @@ class HookEntry : XposedModule() {
             watch.onGlobalLayout()
         }
 
-        private fun teardown(reload: Boolean) {
+        private fun teardown() {
+            generation++
             bootstrapHandled.set(true)
             clearBootstrap()
-            preparing = false
-            for ((view, watch) in clockWatches.entries.toList()) watch.detach(view)
+            waitingForUnlock = false
+            for ((view, watch) in clockWatches.toMap()) optional { watch.detach(view) }
+            clockWatches.clear()
             optional { launcher?.close() }
             launcher = null
-            optional { if (reload) engine?.closeForHotReload() else engine?.close() }
+            val current = engine
             engine = null
+            optional { current?.close() }
             disableColors()
-            BatteryIconOnly.reset()
+            optional { BatteryIconOnly.reset() }
             HookRegistry.clear()
         }
 
         fun stopHooks(error: Throwable) {
-            teardown(false)
+            if (RuntimeHealthGuard.bypassed || host == null) return
+            health?.close()
+            health = null
+            teardown()
             guard?.initializationFailed(error) ?: host?.let { CrashGuard.failClosed(it, error) }
             Hooks.log(error)
         }
@@ -262,7 +313,7 @@ class HookEntry : XposedModule() {
             optional { NotificationIconTintAdapter.reset() }
             optional { ModernTintAdapter.reset() }
             optional { BatteryAdapter.reset() }
-            guard?.disarm()
+            if (!RuntimeHealthGuard.bypassed) guard?.disarm()
         }
 
         private fun attachRoot(root: View): Boolean {
@@ -286,9 +337,14 @@ class HookEntry : XposedModule() {
 
             override fun onGlobalLayout() {
                 val owner = view.get() ?: return
-                if (detached) return
+                if (detached || RuntimeHealthGuard.bypassed) return
                 try {
-                    if (attachRoot(owner.rootView)) owner.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                    val root = owner.rootView
+                    val current = engine
+                    // 初回接続後も同じバーのレイアウト変更でロック解除を再確認する。
+                    if (current != null && current.liveRoot() === root) current.availabilityChanged()
+                    else if (attachRoot(root) && engine?.liveRoot() !== root)
+                        owner.viewTreeObserver.removeOnGlobalLayoutListener(this)
                 } catch (error: Throwable) {
                     detach(owner)
                     stopHooks(error)
@@ -307,8 +363,8 @@ class HookEntry : XposedModule() {
 
             fun detach(view: View) {
                 detached = true
-                if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                view.removeOnAttachStateChangeListener(this)
+                optional { if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnGlobalLayoutListener(this) }
+                optional { view.removeOnAttachStateChangeListener(this) }
                 clockWatches.remove(view)
             }
         }

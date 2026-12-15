@@ -53,7 +53,9 @@ internal class LauncherMotion(
     private val worker = BackgroundExecutors.serial("ArrowsBarMotionConfig")
     private val handles = mutableListOf<HookCallback.Unhook>()
     @Volatile private var endpoint: IBinder? = null
-    private var revision = 0
+    @Volatile private var revision = 0
+    private val refreshRequest = LatestRequest()
+    private val backoff = EndpointBackoff()
     @Volatile private var retired = false
     private var last: MotionFrame? = null
     private var lastSource = MotionSource.SURFACE
@@ -80,12 +82,17 @@ internal class LauncherMotion(
     }
 
     init {
-        context.contentResolver.registerContentObserver(ConfigProvider.URI!!, true, observer)
-        refresh()
+        try {
+            context.contentResolver.registerContentObserver(ConfigProvider.URI!!, true, observer)
+            refresh()
+        } catch (error: Throwable) {
+            close()
+            throw error
+        }
     }
 
     private fun submitWorker(task: Runnable): Boolean {
-        if (retired || worker.isShutdown) return false
+        if (retired || RuntimeHealthGuard.bypassed || worker.isShutdown) return false
         return try {
             worker.execute(task)
             true
@@ -95,20 +102,40 @@ internal class LauncherMotion(
     }
 
     private fun refresh() {
-        if (retired) return
+        if (retired || RuntimeHealthGuard.bypassed) return
         main.removeCallbacks(retry)
-        val request = ++revision
-        submitWorker {
-            var wanted = true
+        revision++
+        if (!refreshRequest.reserve()) return
+        val submitted = submitWorker {
+            refreshRequest.started()
+            if (retired || RuntimeHealthGuard.bypassed) return@submitWorker
+            val request = revision
+            var wanted = false
+            var resolved = false
             val binder = runCatching {
                 context.contentResolver.acquireUnstableContentProviderClient(ConfigProvider.URI!!)?.use {
+                    if (retired || RuntimeHealthGuard.bypassed) return@use null
                     val config = it.call("config", null, null) ?: return@use null
                     wanted = config.getBoolean("enabled") && config.getBoolean("motion", true)
-                    if (wanted) it.call("motion_endpoint", null, null)?.getBinder("motion_endpoint") else null
+                    if (!wanted) {
+                        resolved = true
+                        return@use null
+                    }
+                    if (retired || RuntimeHealthGuard.bypassed) return@use null
+                    val response = it.call("motion_endpoint", null, null) ?: return@use null
+                    val current = response.getBinder("motion_endpoint")
+                    resolved = true
+                    current
                 }
             }.getOrNull()?.takeIf { it.isBinderAlive }
             main.post {
-                if (retired || request != revision) return@post
+                if (retired || RuntimeHealthGuard.bypassed || request != revision) return@post
+                // 設定の一時的な取得失敗で、動作中の追従フックを解除しない。
+                if (!resolved) {
+                    if (endpoint?.isBinderAlive == false) disable()
+                    main.postDelayed(retry, backoff.next())
+                    return@post
+                }
                 if (binder !== endpoint) {
                     disable()
                     if (binder != null) {
@@ -128,9 +155,13 @@ internal class LauncherMotion(
                         }.onFailure(::fail)
                     }
                 }
-                if (wanted && binder == null) main.postDelayed(retry, 3000)
+                if (retired) return@post
+                if (binder == null) guard.disarm()
+                if (wanted && binder == null) main.postDelayed(retry, backoff.next())
+                else backoff.reset()
             }
         }
+        if (!submitted) refreshRequest.started()
     }
 
     private fun optional(install: () -> Unit) {
@@ -160,7 +191,7 @@ internal class LauncherMotion(
 
     private val targetType by lazy { type("android.view.RemoteAnimationTarget") }
 
-    fun connected() = endpoint != null && !retired
+    fun connected() = endpoint != null && !retired && !RuntimeHealthGuard.bypassed
 
     private val activityType = runCatching {
         ActivityManager.RunningTaskInfo::class.java.getField("topActivityType")
@@ -442,7 +473,7 @@ internal class LauncherMotion(
         main.removeCallbacks(timeout)
         val frame = last ?: return
         last = null
-        if (endpoint == null) return
+        if (!connected()) return
         runCatching { transmit(frame.copy(time = SystemClock.uptimeMillis(), end = true)) }.onFailure {
             if (reconnect && isEndpointDisconnect(it)) handleDisconnect() else Hooks.log(it)
         }
@@ -459,22 +490,21 @@ internal class LauncherMotion(
         surfaces.clear()
         overview = null
         touching = false
-        guard.disarm()
+        if (!RuntimeHealthGuard.bypassed) guard.disarm()
     }
 
     private fun fail(error: Throwable) {
-        close()
-        guard.initializationFailed(error)
+        if (!retired && !RuntimeHealthGuard.bypassed) HookEntry.stopHooks(error)
     }
 
-    fun readyForHotReload() = worker.activeCount == 0 && worker.queue.isEmpty()
+    fun readyForHotReload() = BackgroundExecutors.awaitIdle(worker)
 
     fun close() {
         if (retired) return
         retired = true
         main.removeCallbacksAndMessages(null)
+        runCatching { context.contentResolver.unregisterContentObserver(observer) }.onFailure(Hooks::log)
+        worker.shutdownNow()
         disable()
-        runCatching { context.contentResolver.unregisterContentObserver(observer) }
-        worker.shutdown()
     }
 }

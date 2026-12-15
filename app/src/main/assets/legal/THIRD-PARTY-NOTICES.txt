@@ -1,4 +1,4 @@
-Arrows Adaptive Bar — Open-source notices
+arrows Adaptive Bar — Open-source notices
 
 Each component retains its own license and copyright. See the accompanying
 license catalog for individual notices, including the DexKit core and libc++.

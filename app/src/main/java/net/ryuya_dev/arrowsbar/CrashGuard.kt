@@ -29,6 +29,7 @@ import kotlin.math.log
 class CrashGuard private constructor(context: Context) {
     private val context: Context
     private val file: AtomicFile
+    private val generation = SystemClock.elapsedRealtimeNanos()
     private val reports = ThreadPoolExecutor(
         1, 1, 10, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>(),
         ThreadFactory { task -> Thread(task, "ArrowsBarGuardReport") },
@@ -36,14 +37,14 @@ class CrashGuard private constructor(context: Context) {
 
     private val receiverLock = Any()
     private var unlockReceiver: BroadcastReceiver? = null
-    private var retired: Boolean = false
+    @Volatile private var retired: Boolean = false
 
-    internal fun readyForHotReload() = reports.activeCount == 0 && reports.queue.isEmpty()
+    internal fun readyForHotReload() = BackgroundExecutors.awaitIdle(reports)
 
     internal fun retire() {
         synchronized(receiverLock) { retired = true }
         unregisterUnlockReceiver()
-        reports.shutdown()
+        reports.shutdownNow()
     }
 
     private fun unregisterUnlockReceiver() {
@@ -119,7 +120,7 @@ class CrashGuard private constructor(context: Context) {
         var output: FileOutputStream? = null
         try {
             output = file.startWrite()
-            state.encode().store(output, "Arrows Adaptive Bar crash protection")
+            state.encode().store(output, "arrows Adaptive Bar crash protection")
             file.finishWrite(output)
         } catch (error: Throwable) {
             if (output != null) file.failWrite(output)
@@ -169,6 +170,8 @@ class CrashGuard private constructor(context: Context) {
 
     private fun publish() {
         val result = Bundle()
+        // 新規エンジンがまだなくても更新前のホーム接続を無効化する。
+        if (context.packageName == "com.android.systemui") result.putLong("motion_generation", generation)
         result.putBoolean("blocked", state.blocked)
         result.putInt("count", state.crashes.size)
         result.putString("cause", state.cause)
@@ -177,6 +180,7 @@ class CrashGuard private constructor(context: Context) {
             reports.execute(
                 Runnable {
                     for (attempt in 0..2) {
+                        if (retired || RuntimeHealthGuard.bypassed) return@Runnable
                         try {
                             ConfigProviderClient.call(context, "guard_status", null, result)
                             return@Runnable
@@ -193,7 +197,7 @@ class CrashGuard private constructor(context: Context) {
     companion object {
         @JvmStatic
         @JvmOverloads
-        fun open(context: Context, armOnOpen: Boolean = true): CrashGuard {
+        fun open(context: Context, reloading: Boolean = false): CrashGuard {
             val guard = CrashGuard(context)
             try {
                 if (
@@ -243,8 +247,9 @@ class CrashGuard private constructor(context: Context) {
                 val hostVersion = runCatching {
                     context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode
                 }.getOrDefault(0L)
-                guard.state.observe(now, boot, reset, exits, BuildConfig.VERSION_CODE, hostVersion)
-                if (!guard.state.blocked && armOnOpen) {
+                guard.state.observe(now, boot, reset, exits, BuildConfig.VERSION_CODE, hostVersion,
+                    continuingPid = if (reloading) Process.myPid() else null)
+                if (!guard.state.blocked) {
                     guard.state.arm(Process.myPid(), now)
                     guard.armed = true
                 }

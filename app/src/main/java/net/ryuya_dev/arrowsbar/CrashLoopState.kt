@@ -43,7 +43,10 @@ class CrashLoopState {
         exits: MutableList<CrashLoopState.Exit?>,
         currentModuleVersion: Int = moduleVersion,
         currentHostVersion: Long = hostVersion,
+        continuingPid: Int? = null,
     ) {
+        // ホットリロードで生存中と分かっているプロセスの古い終了記録は数えない。
+        if (continuingPid != null) disarm(continuingPid)
         val versionChanged =
             (currentModuleVersion > 0 && moduleVersion != currentModuleVersion) ||
                 (hostVersion > 0L && currentHostVersion > 0L && hostVersion != currentHostVersion)

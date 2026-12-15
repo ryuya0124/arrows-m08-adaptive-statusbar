@@ -82,7 +82,7 @@ internal object NotificationIconTintAdapter {
     }
 
     fun reset() {
-        colors.keys.toList().forEach(::restore)
+        colors.keys.toList().forEach { view -> runCatching { restore(view) }.onFailure(Hooks::log) }
         type = null
     }
 }

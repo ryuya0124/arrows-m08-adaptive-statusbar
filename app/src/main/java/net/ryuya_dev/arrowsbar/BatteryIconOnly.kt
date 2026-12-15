@@ -118,7 +118,9 @@ internal object BatteryIconOnly {
         configure(false, false)
         synchronized(watched) {
             meter = null
-            watched.keys.toList().forEach { it.removeOnAttachStateChangeListener(listener) }
+            watched.keys.toList().forEach { view ->
+                runCatching { view.removeOnAttachStateChangeListener(listener) }.onFailure(Hooks::log)
+            }
             watched.clear()
         }
     }

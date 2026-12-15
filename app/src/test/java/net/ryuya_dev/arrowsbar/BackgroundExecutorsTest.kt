@@ -40,4 +40,30 @@ class BackgroundExecutorsTest {
             worker.shutdownNow()
         }
     }
+
+    @Test
+    fun reloadWaitsForQueuedWorkButDoesNotLeaveTimeoutMarkers() {
+        val worker = BackgroundExecutors.serial("ReloadWorkerTest")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var completed = false
+        try {
+            assertTrue(BackgroundExecutors.awaitIdle(worker))
+            assertEquals(0, worker.poolSize)
+            worker.execute {
+                entered.countDown()
+                release.await(2, TimeUnit.SECONDS)
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertFalse(BackgroundExecutors.awaitIdle(worker, 5))
+            assertTrue(worker.queue.isEmpty())
+            worker.execute { completed = true }
+            release.countDown()
+            assertTrue(BackgroundExecutors.awaitIdle(worker, 2000))
+            assertTrue(completed)
+        } finally {
+            release.countDown()
+            worker.shutdownNow()
+        }
+    }
 }

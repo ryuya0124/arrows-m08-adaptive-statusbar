@@ -1,5 +1,5 @@
 <resources>
-  <string name="enabled">Arrows Adaptive Bar を有効にする</string>
+  <string name="enabled">arrows Adaptive Bar を有効にする</string>
   <string name="enabled_note">自動配色と表示・動作がON（OFFで純正表示）</string>
   <string name="color_targets">配色する対象</string>
   <string name="clock">日付・時刻</string>
@@ -23,6 +23,9 @@
   <string name="debug">診断ログ・背景画像を保存</string>
   <string name="root_check">root状態を確認</string>
   <string name="root_status">root状態</string>
+  <string name="root_granted">root権限取得済み</string>
+  <string name="root_denied">root未許可のため実行できません。</string>
+  <string name="root_unknown">root権限を確認できませんでした。</string>
   <string name="root_timeout">root確認がタイムアウトしました</string>
   <string name="close">閉じる</string>
   <string name="pattern_title">背景による配色を確認</string>
@@ -50,12 +53,21 @@
   <string name="fade_duration">フェード時間</string>
   <string name="fade_duration_value">フェード時間: %1$d ms</string>
   <string name="fade_duration_note">0 msで即時切り替え。長くすると滑らかになりますが、反応は遅くなります。</string>
+  <string name="vector_title">Vector dex2oat の安全確認</string>
+  <string name="vector_checking">root 権限で vectord の保持FDを検査しています。</string>
+  <string name="vector_recheck">再検査</string>
+  <string name="vector_healthy">正常です。すべての dex2oat64 FD が純正の ART と一致しました。</string>
+  <string name="vector_contaminated">Vector dex2oat が汚染状態です。APK更新・コンパイル・再起動操作を行わず、端末を完全再起動してください</string>
+  <string name="vector_no_root">FDの直接検査とホストの再読み込みはできません。</string>
+  <string name="vector_locked">Vector 汚染を検知しました。端末を完全再起動してください。</string>
+  <string name="vector_restarted">システムのソフト再起動を検知しました。ホストの再起動とホットリロードを停止しています。端末を完全再起動してください。</string>
+  <string name="vector_unknown">安全を確認できないため、ホストの再起動を停止しました。Vector の動作を確認し、再検査してください。</string>
   <string name="guard_title">クラッシュ保護</string>
   <string name="guard_note">2分間に3回の異常終了、またはモジュールの処理エラーで動作を停止します。解除前に原因を確認してください。</string>
   <string name="guard_blocked">クラッシュ保護が働き、本モジュールは停止しています。原因を確認してから保護を解除してください。</string>
   <string name="guard_reset">保護を解除してSystemUIとFjHomeを再読み込み</string>
   <string name="guard_reload_note">再読み込みでロック画面に戻る場合があります。root権限が必要です。</string>
-  <string name="guard_reloaded">再読み込みを開始しました。完了したら、設定で「Arrows Adaptive Bar を有効にする」をONにしてください。</string>
+  <string name="guard_reloaded">再読み込みを開始しました。完了したら、設定で「arrows Adaptive Bar を有効にする」をONにしてください。</string>
   <string name="guard_reset_scheduled">解除を予約しました。端末を再起動するか、対象のアプリを手動で再読み込みしてください。</string>
   <string name="guard_reload_failed">解除リクエストを保存できませんでした。もう一度お試しください。</string>
   <string name="motion_enabled">アプリの開閉に追従</string>

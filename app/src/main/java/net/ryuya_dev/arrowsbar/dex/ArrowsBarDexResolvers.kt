@@ -32,7 +32,7 @@ internal object ArrowsBarDexResolvers {
     private const val MODERN = "com.android.systemui.statusbar.pipeline.shared.ui.view.ModernStatusBarView"
 
     /** キャッシュが揃えばすぐ適用し、未解析分のみを単一のワーカーで処理する。 */
-    fun prepare(context: Context, ready: () -> Unit) {
+    fun prepare(context: Context, current: () -> Boolean, ready: () -> Unit) {
         val info = context.applicationInfo
         val target = DexFeatureCache.TargetInfo(
             info.sourceDir, context.createDeviceProtectedStorageContext().dataDir.path,
@@ -49,15 +49,18 @@ internal object ArrowsBarDexResolvers {
         val misses = scanners.filterKeys { cached[it] == null }
         val known = cached.values.mapNotNull { it?.bindings }
         if (misses.isEmpty()) {
+            if (!current()) return
             DexSymbols.install(known)
             ready()
             return
         }
         val main = Handler(Looper.getMainLooper())
         Thread({
-            val resolved = runCatching { DexFeatureCache.resolveFeaturesBatch(misses, target) }
+            val resolved = runCatching { DexFeatureCache.resolveFeaturesBatch(misses, target, current) }
                 .onFailure(Hooks::log).getOrDefault(emptyMap())
+            if (!current()) return@Thread
             main.post {
+                if (!current()) return@post
                 DexSymbols.install(known + resolved.values)
                 ready()
             }

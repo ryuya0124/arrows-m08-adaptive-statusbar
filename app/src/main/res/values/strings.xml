@@ -1,6 +1,6 @@
 <resources>
-  <string name="app_name" translatable="false">Arrows Adaptive Bar</string>
-  <string name="enabled">Enable Arrows Adaptive Bar</string>
+  <string name="app_name" translatable="false">arrows Adaptive Bar</string>
+  <string name="enabled">Enable arrows Adaptive Bar</string>
   <string name="enabled_note">Colors and motion on · Turn off for the stock view</string>
   <string name="color_targets">Items to color</string>
   <string name="clock">Date and time</string>
@@ -24,6 +24,9 @@
   <string name="debug">Save diagnostic logs and background image</string>
   <string name="root_check">Check root access</string>
   <string name="root_status">Root access</string>
+  <string name="root_granted">Root access granted.</string>
+  <string name="root_denied">Cannot continue because root access was not granted.</string>
+  <string name="root_unknown">Could not verify root access.</string>
   <string name="root_timeout">Root check timed out.</string>
   <string name="close">Close</string>
   <string name="pattern_title">Check colors against the background</string>
@@ -51,12 +54,21 @@
   <string name="fade_duration">Fade duration</string>
   <string name="fade_duration_value">Fade duration: %1$d ms</string>
   <string name="fade_duration_note">0 ms switches instantly. Longer fades are smoother but respond more slowly.</string>
+  <string name="vector_title">Vector dex2oat safety</string>
+  <string name="vector_checking">Checking the file descriptors held by vectord with root access…</string>
+  <string name="vector_recheck">Check again</string>
+  <string name="vector_healthy">All dex2oat64 file descriptors match the original ART binary.</string>
+  <string name="vector_contaminated">Vector dex2oat is contaminated. Do not update APKs, compile, or restart individual processes. Perform a full device reboot.</string>
+  <string name="vector_no_root">Direct FD inspection and host reloads are unavailable.</string>
+  <string name="vector_locked">Vector contamination detected. Fully reboot your device.</string>
+  <string name="vector_restarted">A framework restart was detected. Host restarts and hot reloads are blocked. Fully reboot your device.</string>
+  <string name="vector_unknown">Host restarts are blocked because safety could not be verified. Check Vector, then try again.</string>
   <string name="guard_title">Crash protection</string>
   <string name="guard_note">Protection stops the module after three crashes in two minutes or immediately if a module error occurs. Check the cause before resetting.</string>
   <string name="guard_blocked">Crash protection is active and this module is stopped. Check the cause before resetting protection.</string>
   <string name="guard_reset">Reset protection and reload SystemUI and FjHome</string>
   <string name="guard_reload_note">Reloading may return to the lock screen. Root access is required.</string>
-  <string name="guard_reloaded">Reload started. When it finishes, turn on Arrows Adaptive Bar in settings.</string>
+  <string name="guard_reloaded">Reload started. When it finishes, turn on arrows Adaptive Bar in settings.</string>
   <string name="guard_reset_scheduled">Reset saved. Restart your phone or reload the selected apps manually to apply it.</string>
   <string name="guard_reload_failed">Could not save the reset request. Please try again.</string>
   <string name="motion_enabled">Follow app opening and closing</string>

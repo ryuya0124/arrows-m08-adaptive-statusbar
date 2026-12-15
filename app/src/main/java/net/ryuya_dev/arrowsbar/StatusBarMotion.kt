@@ -11,10 +11,8 @@ import android.graphics.Path.Direction
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
-import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
-import android.os.IBinder
 import android.os.Parcel
 import android.os.PowerManager
 import android.os.SystemClock
@@ -32,6 +30,7 @@ import android.widget.ImageView
 import android.widget.TextView
 import net.ryuya_dev.arrowsbar.hook.Hooks
 import net.ryuya_dev.arrowsbar.hook.Reflect
+import java.lang.ref.WeakReference
 import java.util.ArrayList
 import java.util.List
 import java.util.concurrent.Executor
@@ -47,12 +46,23 @@ import kotlin.math.floor
 import kotlin.math.log
 import kotlin.math.round
 
+// 入力チャネルは標準のまま作成させ、非タッチ・非フォーカスはウィンドウのフラグで指定する。
+internal const val MOTION_WINDOW_FLAGS =
+    LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_NOT_TOUCHABLE or
+        LayoutParams.FLAG_LAYOUT_IN_SCREEN or LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+        LayoutParams.FLAG_HARDWARE_ACCELERATED
+
 /** SystemUI 内で本物のバーと操作を受け付けない一時描画を管理する。 */
-class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean?>) {
+class StatusBarMotion(
+    root: View,
+    main: Handler,
+    private val keyguardChanged: (Boolean) -> Unit,
+    motionChanged: Consumer<Boolean?>,
+) {
     private val root: View
     private val main: Handler
     private val motionChanged: Consumer<Boolean?>
-    private val launcherUid: Int
+    private val generation = SystemClock.elapsedRealtimeNanos()
     private val pending: AtomicReference<MotionFrame?> = AtomicReference<MotionFrame?>()
     private val posted: AtomicBoolean = AtomicBoolean()
     private val drain: Runnable = Runnable { this.drain() }
@@ -70,14 +80,17 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     private val keyguard: KeyguardManager?
     private var observingKeyguard = false
     private val keyguardListener = KeyguardManager.KeyguardLockedStateListener { locked ->
-        if (locked) cancel("keyguard")
+        if (!closed) {
+            if (locked) cancel("keyguard")
+            keyguardChanged(locked)
+        }
     }
     @Volatile private var overlay: Overlay? = null
     private var preparingOverlay = false
     private var prepareFailed = false
     private val prepareOverlay = Runnable {
         preparingOverlay = false
-        if (enabled && !active && !closed && !failed && overlay == null &&
+        if (enabled && !active && !closed && !RuntimeHealthGuard.bypassed && !failed && overlay == null &&
             root.isAttachedToWindow && root.isShown && root.display?.state == Display.STATE_ON
         ) {
             runCatching {
@@ -118,7 +131,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     private var originalAlpha: Float = 0f
     @Volatile private var active: Boolean = false
     private var enabled: Boolean = false
-    private var closed: Boolean = false
+    @Volatile private var closed: Boolean = false
     private var failed: Boolean = false
     @Volatile private var updates: Long = 0
     @Volatile private var handoffs: Long = 0
@@ -127,21 +140,17 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     @Volatile private var colorSpans: Int = 0
     @Volatile private var textPalette: Int = 0
     @Volatile private var reason: String = "waiting for FjHome"
-    private val endpoint: IBinder =
-        object : Binder() {
-            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-                if (code != IBinder.FIRST_CALL_TRANSACTION) return false
-                if (launcherUid < 0 || Binder.getCallingUid() != launcherUid)
-                    throw SecurityException("FjHome required")
-                val frame = MotionFrame.read(data!!)
-                pending.accumulateAndGet(
-                    frame,
-                    BinaryOperator { a: MotionFrame?, b: MotionFrame -> MotionTrack.newer(a, b) },
-                )
-                postDrain()
-                return true
-            }
-        }
+    private val relay = MotionRelay(this)
+    private val endpoint: MotionEndpoint
+
+    internal fun receive(data: Parcel) {
+        if (closed || RuntimeHealthGuard.bypassed) return
+        val frame = MotionFrame.read(data)
+        pending.accumulateAndGet(
+            frame, BinaryOperator { a: MotionFrame?, b: MotionFrame -> MotionTrack.newer(a, b) },
+        )
+        postDrain()
+    }
 
     init {
         this.root = root
@@ -153,17 +162,24 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
         context = root.getContext().createWindowContext(display, windowType, null)
         power = context.getSystemService(PowerManager::class.java)
         keyguard = context.getSystemService(KeyguardManager::class.java)
-        launcherUid = runCatching { context.packageManager.getPackageUid("com.fujitsu.mobile_phone.fjhome", 0) }.getOrDefault(-1)
+        val launcherUid = runCatching { context.packageManager.getPackageUid("com.fujitsu.mobile_phone.fjhome", 0) }.getOrDefault(-1)
+        endpoint = MotionEndpoint(launcherUid, relay)
         windows =
             checkNotNull(context.getSystemService<WindowManager?>(WindowManager::class.java)) {
                 "WindowManager unavailable"
             }
-        root.addOnLayoutChangeListener(layoutListener)
+        try {
+            root.addOnLayoutChangeListener(layoutListener)
+        } catch (error: Throwable) {
+            runCatching { root.removeOnLayoutChangeListener(layoutListener) }
+            throw error
+        }
     }
 
     fun registration(): Bundle {
         val bundle = Bundle()
-        bundle.putBinder("motion_endpoint", endpoint)
+        bundle.putLong("motion_generation", generation)
+        if (!closed) bundle.putBinder("motion_endpoint", endpoint)
         return bundle
     }
 
@@ -173,7 +189,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
 
     @SuppressLint("MissingPermission")
     fun configure(enabled: Boolean) {
-        if (this.enabled == enabled) return
+        if (closed || this.enabled == enabled) return
         this.enabled = enabled
         failed = false
         prepareFailed = false
@@ -217,19 +233,19 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     }
 
     private fun postDrain() {
+        if (closed || RuntimeHealthGuard.bypassed) return
         if (posted.compareAndSet(false, true) && !main.post(drain)) posted.set(false)
     }
 
     private fun drain() {
         try {
             val frame = pending.getAndSet(null)
-            if (closed || frame == null) return
+            if (closed || RuntimeHealthGuard.bypassed || frame == null) return
             update(frame)
         } catch (error: Throwable) {
-            finish("unavailable")
             failed = true
+            cancel("unavailable")
             Hooks.log("ArrowsBar: motion disabled: " + error)
-            HookEntry.stopHooks(error)
         } finally {
             posted.set(false)
             if (!closed && pending.get() != null) postDrain()
@@ -293,6 +309,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
             )
         if (timing!!.handedOff() && visibleOverlay() == null) {
             val drawing = overlay ?: addOverlay(View.VISIBLE)
+            check(!drawing.removing)
             drawing.visibility = View.VISIBLE
             handoffs++
             Hooks.log(
@@ -310,7 +327,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     private fun visibleOverlay(): Overlay? = overlay?.takeIf { it.visibility == View.VISIBLE }
 
     private fun addOverlay(visibility: Int): Overlay {
-        val drawing = Overlay().apply { this.visibility = visibility }
+        val drawing = Overlay(context, this).apply { this.visibility = visibility }
         val p =
             LayoutParams(
                 LayoutParams.MATCH_PARENT,
@@ -319,30 +336,23 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
                     LayoutParams::class.java,
                     "TYPE_STATUS_BAR_SUB_PANEL",
                 ),
-                (LayoutParams.FLAG_NOT_FOCUSABLE or
-                    LayoutParams.FLAG_NOT_TOUCHABLE or
-                    LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                    LayoutParams.FLAG_HARDWARE_ACCELERATED),
+                MOTION_WINDOW_FLAGS,
                 PixelFormat.TRANSLUCENT,
             )
         p.gravity = Gravity.TOP or Gravity.LEFT
         p.setFitInsetsTypes(0)
         p.layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-        p.setTitle("ArrowsBar transition")
+        p.setTitle("arrows Adaptive Bar transition")
         p.packageName = "com.android.systemui"
         Reflect.callMethod(p, "setTrustedOverlay")
-        Reflect.setIntField(
-            p,
-            "inputFeatures",
-            Reflect.getIntField(p, "inputFeatures") or
-                Reflect.getStaticIntField(
-                    LayoutParams::class.java,
-                    "INPUT_FEATURE_NO_INPUT_CHANNEL",
-                ),
-        )
-        windows.addView(drawing, p)
+        // Android 16 では入力チャネルを省略すると追加結果の読み戻しで例外になる。
         overlay = drawing
+        try {
+            windows.addView(drawing, p)
+        } catch (error: Throwable) {
+            removeOverlay()
+            throw error
+        }
         return drawing
     }
 
@@ -587,31 +597,26 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     }
 
     private fun releaseDrawing() {
-        Choreographer.getInstance().removeFrameCallback(opacityFrame)
+        runCatching { Choreographer.getInstance().removeFrameCallback(opacityFrame) }.onFailure(Hooks::log)
         opacityScheduled = false
         val changed: Boolean = active
         if (active) {
-            root.setAlpha(originalAlpha)
+            runCatching { root.setAlpha(originalAlpha) }.onFailure(Hooks::log)
             completed++
         }
         active = false
         colorSource = MotionPalette.Source.SCREEN
         visibleOverlay()?.let { drawing ->
             drawing.opacity = 0f
-            drawing.visibility = View.GONE
+            runCatching { drawing.visibility = View.GONE }.onFailure(Hooks::log)
         }
         // 古い座標の結果だけを捨て、色の遷移と判定履歴は引き継ぐ。
-        if (changed) motionChanged.accept(false)
+        if (changed && !closed) runCatching { motionChanged.accept(false) }.onFailure(Hooks::log)
     }
 
     private fun removeOverlay() {
         val drawing = overlay ?: return
-        overlay = null
-        try {
-            windows.removeViewImmediate(drawing)
-        } catch (error: Throwable) {
-            Hooks.log("ArrowsBar: motion cleanup: " + error)
-        }
+        if (!drawing.removing) drawing.remove(windows)
     }
 
     fun status(): String? {
@@ -640,7 +645,9 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
 
     fun close() {
         closed = true
-        root.removeOnLayoutChangeListener(layoutListener)
+        relay.close()
+        pending.set(null)
+        runCatching { root.removeOnLayoutChangeListener(layoutListener) }.onFailure(Hooks::log)
         stopObservingKeyguard()
         cancel("closed")
         main.removeCallbacks(drain)
@@ -651,69 +658,93 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
         const val PREPARE_WINDOW_DELAY_MS = 700L
     }
 
-    private inner class Overlay : View(context) {
+    // 除去を再試行する間もウィンドウから旧エンジンを保持しない。
+    private class Overlay(context: Context, owner: StatusBarMotion) : View(context) {
+        private val owner = WeakReference(owner)
         @Volatile @JvmField var opacity: Float = 0f
-        private val clip: Path = Path()
+        private val clip = Path()
+        var removing = false
+            private set
 
         init {
-            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO)
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+        fun remove(windows: WindowManager, attempt: Int = 0) {
+            removing = true
+            opacity = 0f
+            runCatching { visibility = GONE }
+            try {
+                windows.removeViewImmediate(this)
+            } catch (error: Throwable) {
+                if (error !is IllegalArgumentException || parent != null || isAttachedToWindow) {
+                    Hooks.log("ArrowsBar: motion cleanup: " + error)
+                    if (attempt < 3 && Handler(context.mainLooper).postDelayed(
+                            { remove(windows, attempt + 1) }, 100L,
+                        )) return
+                    runCatching { windows.removeView(this) }.onFailure {
+                        removing = false
+                        Hooks.log(it)
+                        return
+                    }
+                }
+            }
+            owner.get()?.let { if (it.overlay === this) it.overlay = null }
+            owner.clear()
         }
 
         override fun onDraw(canvas: Canvas) {
+            val motion = owner.get() ?: return
+            if (removing || motion.closed || RuntimeHealthGuard.bypassed) return
             try {
-                drawBar(canvas)
+                motion.drawBar(canvas, clip, opacity)
             } catch (error: Throwable) {
-                failed = true
-                main.post(
-                    Runnable {
-                        cancel("drawing unavailable")
-                        HookEntry.stopHooks(error)
-                    },
-                )
+                motion.failed = true
+                motion.main.post { if (!motion.closed) motion.cancel("drawing unavailable") }
                 Hooks.log("ArrowsBar: motion draw: " + error)
             }
         }
+    }
 
-        fun drawBar(canvas: Canvas) {
-            if (root.width <= 0 || root.height <= 0) return
-            check(canvas.isHardwareAccelerated()) { "Hardware canvas required" }
-            val alpha = Math.round(255 * opacity)
-            if (!active || leaves!!.isEmpty() || track.current() == null || alpha <= 0) return
-            draws++
-            val f = track.current()
-            val scale: Float = f!!.width / root.getWidth()
-            val save = canvas.save()
-            clip.reset()
-            clip.addRoundRect(
-                f!!.x,
-                f!!.y,
-                f!!.x + f!!.width,
-                f!!.y + f!!.height,
-                f!!.radius,
-                f!!.radius,
-                Direction.CW,
+    private fun drawBar(canvas: Canvas, clip: Path, opacity: Float) {
+        if (root.width <= 0 || root.height <= 0) return
+        check(canvas.isHardwareAccelerated()) { "Hardware canvas required" }
+        val alpha = Math.round(255 * opacity)
+        if (!active || leaves!!.isEmpty() || track.current() == null || alpha <= 0) return
+        draws++
+        val f = track.current()
+        val scale: Float = f!!.width / root.getWidth()
+        val save = canvas.save()
+        clip.reset()
+        clip.addRoundRect(
+            f!!.x,
+            f!!.y,
+            f!!.x + f!!.width,
+            f!!.y + f!!.height,
+            f!!.radius,
+            f!!.radius,
+            Direction.CW,
+        )
+        canvas.clipPath(clip)
+        canvas.translate(f!!.x, f!!.y)
+        canvas.scale(scale, scale)
+        val layer =
+            canvas.saveLayerAlpha(
+                0f,
+                0f,
+                root.getWidth().toFloat(),
+                root.getHeight().toFloat(),
+                alpha,
             )
-            canvas.clipPath(clip)
-            canvas.translate(f!!.x, f!!.y)
-            canvas.scale(scale, scale)
-            val layer =
-                canvas.saveLayerAlpha(
-                    0f,
-                    0f,
-                    root.getWidth().toFloat(),
-                    root.getHeight().toFloat(),
-                    alpha,
-                )
-            for (leaf in leaves!!) {
-                if (!leaf!!.view!!.isAttachedToWindow()) continue
-                val child = canvas.save()
-                canvas.clipRect(leaf!!.clip!!)
-                canvas.concat(leaf!!.transform)
-                leaf!!.view!!.draw(canvas)
-                canvas.restoreToCount(child)
-            }
-            canvas.restoreToCount(layer)
-            canvas.restoreToCount(save)
+        for (leaf in leaves!!) {
+            if (!leaf!!.view!!.isAttachedToWindow()) continue
+            val child = canvas.save()
+            canvas.clipRect(leaf!!.clip!!)
+            canvas.concat(leaf!!.transform)
+            leaf!!.view!!.draw(canvas)
+            canvas.restoreToCount(child)
         }
+        canvas.restoreToCount(layer)
+        canvas.restoreToCount(save)
     }
 }

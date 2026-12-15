@@ -10,13 +10,48 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
+import net.ryuya_dev.arrowsbar.hook.Hooks
 import java.util.Arrays
-import kotlin.concurrent.Volatile
 import kotlin.jvm.JvmField
 
 /* 機密情報を含まない設定のみを公開し、各対象アプリには自身の保護状態の報告だけを許可する。 */
 class ConfigProvider : ContentProvider() {
-    @Volatile private var motionEndpoint: IBinder? = null
+    private val endpoints = EndpointRegistry<IBinder>()
+    private var deathRecipient: IBinder.DeathRecipient? = null
+
+    private fun notifyEndpoint() {
+        context!!.contentResolver.notifyChange(URI!!.buildUpon().appendPath("motion_endpoint").build(), null)
+    }
+
+    private fun updateEndpoint(extras: Bundle) {
+        val endpoint = extras.getBinder("motion_endpoint")
+        val version = extras.getLong("motion_generation")
+        synchronized(endpoints) {
+            val previous = endpoints.current
+            if (!endpoints.update(version, endpoint)) return
+            deathRecipient?.let { recipient -> runCatching { previous?.unlinkToDeath(recipient, 0) } }
+            deathRecipient = null
+            // 状態報告の間隔と接続の寿命を分離し、死亡通知も登録世代ごとに検証する。
+            if (endpoint != null) {
+                val recipient = IBinder.DeathRecipient {
+                    val removed = synchronized(endpoints) {
+                        endpoints.removeDead(version, endpoint) { it.isBinderAlive }.also {
+                            if (it) deathRecipient = null
+                        }
+                    }
+                    if (removed) notifyEndpoint()
+                }
+                try {
+                    endpoint.linkToDeath(recipient, 0)
+                    deathRecipient = recipient
+                } catch (_: android.os.RemoteException) {
+                    endpoints.update(version, null)
+                }
+            }
+        }
+        notifyEndpoint()
+    }
+
     // SharedPreferences はリスナーを弱参照で保持するため、ここで強参照を維持する。
     private val changes: OnSharedPreferenceChangeListener =
         OnSharedPreferenceChangeListener { prefs: SharedPreferences?, key: String? ->
@@ -37,6 +72,16 @@ class ConfigProvider : ContentProvider() {
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        if (method == VectorDiagnostics.KEY) {
+            if (!callerIs("com.android.systemui") && !callerIs("com.fujitsu.mobile_phone.fjhome"))
+                throw SecurityException("Hook host required")
+            val app = context!!
+            val baseline = VectorDiagnostics.baseline(app, ServerProperties.bootSession(app))
+            return Bundle().apply {
+                putString(VectorDiagnostics.BASELINE, baseline?.encode())
+                putString(VectorDiagnostics.KEY, VectorDiagnostics.saved(app))
+            }
+        }
         if (method == "config") {
             val p = getContext()!!.getSharedPreferences("config", 0)
             val b = Bundle()
@@ -85,10 +130,16 @@ class ConfigProvider : ContentProvider() {
             if (!callerIs("com.fujitsu.mobile_phone.fjhome"))
                 throw SecurityException("FjHome required")
             val bundle = Bundle()
-            val endpoint: IBinder? = motionEndpoint
+            val endpoint = endpoints.current
             if (endpoint != null && endpoint.isBinderAlive())
                 bundle.putBinder("motion_endpoint", endpoint)
             return bundle
+        }
+        if (method == "release_motion") {
+            if (!callerIs("com.android.systemui")) throw SecurityException("SystemUI required")
+            require(extras != null && !extras.containsKey("motion_endpoint"))
+            updateEndpoint(extras)
+            return Bundle.EMPTY
         }
         if (method == "status" || method == "guard_status") {
             val system = callerIs("com.android.systemui")
@@ -97,17 +148,8 @@ class ConfigProvider : ContentProvider() {
             if (!system && !launcher) throw SecurityException("Hook host required")
             if (!system && extras != null && extras.containsKey("motion_endpoint"))
                 throw SecurityException("SystemUI required to register motion endpoint")
-            if (extras != null && extras.getBinder("motion_endpoint") != null) {
-                val endpoint = extras.getBinder("motion_endpoint")
-                if (motionEndpoint !== endpoint) {
-                    motionEndpoint = endpoint
-                    getContext()!!
-                        .getContentResolver()
-                        .notifyChange(
-                            ConfigProvider.URI!!.buildUpon().appendPath("motion_endpoint").build(),
-                            null,
-                        )
-                }
+            if (system && extras != null && extras.containsKey("motion_generation")) {
+                updateEndpoint(extras)
             }
             if (method == "guard_status") {
                 requireNotNull(extras) { "Guard status required" }
@@ -171,12 +213,22 @@ class ConfigProvider : ContentProvider() {
 
     companion object {
         @JvmField val URI: Uri? = Uri.parse("content://net.ryuya_dev.arrowsbar.config")
+        internal val VECTOR_URI = URI!!.buildUpon().appendPath(VectorDiagnostics.KEY).build()
     }
 }
 
 /** モジュールの更新や停止で呼び出し側まで終了しないようにする。 */
 internal object ConfigProviderClient {
+    // 解除が遅れてもワーカーに旧エンジンやウィンドウの参照を残さない。
+    fun releaseMotion(context: Context, registration: Bundle): Runnable {
+        val host = context.applicationContext ?: context
+        return Runnable {
+            runCatching { call(host, "release_motion", extras = registration) }.onFailure(Hooks::log)
+        }
+    }
+
     fun call(context: Context, method: String, arg: String? = null, extras: Bundle? = null): Bundle? =
-        context.contentResolver.acquireUnstableContentProviderClient(ConfigProvider.URI!!)
-            ?.use { it.call(method, arg, extras) }
+        if (RuntimeHealthGuard.bypassed) null
+        else context.contentResolver.acquireUnstableContentProviderClient(ConfigProvider.URI!!)
+            ?.use { if (RuntimeHealthGuard.bypassed) null else it.call(method, arg, extras) }
 }

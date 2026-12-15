@@ -1,14 +1,28 @@
 package net.ryuya_dev.arrowsbar
 
-/** 休止中はタイマーを停止し、イベントごとに一度だけ起床する。 */
+/** 消灯中はタイマーを停止し、点灯中のロック再確認とキャプチャを独立して予約する。 */
 internal class CaptureWakeups(
     private val post: (Runnable, Long) -> Unit,
     private val remove: (Runnable) -> Unit,
+    private val recheck: () -> Unit = {},
     private val run: () -> Unit,
 ) {
     private var closed = false
     private var waitingForWorker = false
     private val callback = Runnable { if (!closed) run() }
+
+    private var retryPending = false
+    private val retry = Runnable {
+        retryPending = false
+        if (!closed) recheck()
+    }
+
+    // レイアウトや配色の変更が続いても、再確認の期限を先送りしない。
+    fun watchDisplay(needed: Boolean) {
+        if (closed || retryPending == needed) return
+        retryPending = needed
+        if (needed) post(retry, 1_000L) else remove(retry)
+    }
 
     fun request() = schedule(0)
 
@@ -41,6 +55,7 @@ internal class CaptureWakeups(
     }
 
     fun close() {
+        watchDisplay(false)
         closed = true
         waitingForWorker = false
         remove(callback)

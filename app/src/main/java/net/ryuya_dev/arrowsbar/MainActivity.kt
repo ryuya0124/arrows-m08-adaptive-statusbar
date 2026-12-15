@@ -17,10 +17,8 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.Switch
 import android.widget.TextView
-import java.io.File
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 internal fun resolveLanguageIndex(languageTag: String, tags: List<String>): Int =
@@ -37,7 +35,7 @@ class MainActivity : Activity() {
     private lateinit var masterCard: LinearLayout
     private var lastMasterState: Pair<Boolean, Boolean>? = null
     private val masterListener = CompoundButton.OnCheckedChangeListener { _, checked ->
-        val allowed = checked && !protectionBlocked()
+        val allowed = checked && !vectorLocked && !protectionBlocked()
         prefs.edit { putBoolean("enabled", allowed) }
         refreshStatus()
     }
@@ -46,6 +44,14 @@ class MainActivity : Activity() {
     private lateinit var guardSummary: TextView
     private lateinit var guardResetControl: Button
     private var guardResetting = false
+    private lateinit var vectorSummary: TextView
+    private lateinit var vectorCheck: Button
+    private var vectorState = VectorSafetyState.UNKNOWN
+    private var vectorAccess: RootAccess? = null
+    private var checkingVector = false
+    private lateinit var statusPage: LinearLayout
+    private lateinit var informationPage: LinearLayout
+    private var vectorLocked = false
     private val handler = Handler(Looper.getMainLooper())
     private val refresh = object : Runnable {
         override fun run() {
@@ -78,8 +84,13 @@ class MainActivity : Activity() {
         addMotion(display)
         val icons = ui.card(display, R.string.notification_icons_title)
         addNotificationIconOptions(icons)
-        addStatus(pages.page(R.string.tab_status))
-        addInformation(pages.page(R.string.tab_about))
+        statusPage = pages.page(R.string.tab_status)
+        informationPage = pages.page(R.string.tab_about)
+        addStatus(statusPage)
+        addInformation(informationPage)
+        if (VectorInspection.decode(VectorDiagnostics.saved(this))?.state == VectorSafetyState.CONTAMINATED) {
+            vectorState = VectorSafetyState.CONTAMINATED
+        }
         refreshStatus()
         pages.restore()
     }
@@ -119,6 +130,7 @@ class MainActivity : Activity() {
         master.setTextColor(textColor)
         masterNote.setTextColor(textColor)
         masterNote.setText(when {
+            vectorLocked -> R.string.vector_locked
             blocked -> R.string.master_blocked
             !active -> R.string.master_off
             else -> R.string.enabled_note
@@ -285,6 +297,9 @@ class MainActivity : Activity() {
             val clipboard = getSystemService(android.content.ClipboardManager::class.java)
             clipboard?.setPrimaryClip(android.content.ClipData.newPlainText(getString(R.string.status_details), details.text))
         }
+        val vector = ui.card(parent, R.string.vector_title)
+        vectorSummary = ui.note(vector)
+        vectorCheck = ui.button(vector, R.string.vector_recheck) { checkVector() }
         val guard = ui.card(parent, R.string.guard_title)
         guardSummary = ui.note(guard)
         guardResetControl = ui.button(
@@ -302,12 +317,25 @@ class MainActivity : Activity() {
 
     private fun refreshStatus() {
         val blocked = protectionBlocked()
-        val active = !blocked && prefs.getBoolean("enabled", false)
-        updateMaster(active, blocked)
+        val warning = vectorState == VectorSafetyState.CONTAMINATED
+        if (vectorLocked != warning) {
+            vectorLocked = warning
+            ui.setInteractive(statusPage, !warning)
+            statusPage.alpha = 1f
+            ui.setInteractive(informationPage, !warning)
+            lastMasterState = null
+        }
+        val active = !blocked && !warning && prefs.getBoolean("enabled", false)
+        updateMaster(active, blocked || warning)
         if (!blocked) guardResetting = false
-        guardResetControl.isEnabled = blocked && !guardResetting
+        val safe = !checkingVector && VectorSafetyGate.allowsHostRestart(vectorState)
+        guardResetControl.isEnabled = blocked && !guardResetting && safe
+        vectorCheck.isEnabled = !checkingVector && !warning
+        vectorSummary.text = vectorMessage()
+        vectorSummary.setTextColor(if (warning) ui.palette.onErrorContainer else ui.palette.onSurfaceVariant)
+        vectorSummary.setBackgroundColor(if (warning) ui.palette.errorContainer else android.graphics.Color.TRANSPARENT)
         guardSummary.setText(when {
-            guardResetting -> R.string.guard_reset_scheduled
+            guardResetting && safe -> R.string.guard_reset_scheduled
             blocked -> R.string.guard_blocked
             else -> R.string.guard_note
         })
@@ -369,66 +397,85 @@ class MainActivity : Activity() {
         ui.button(about, R.string.legal_title) { startActivity(Intent(this, LicensesActivity::class.java)) }
     }
 
+    private fun withAccess(message: Int): String {
+        val access = vectorAccess?.takeUnless { checkingVector } ?: return getString(message)
+        return getString(access.message) + "\n" + getString(message)
+    }
+
+    private fun vectorMessage() = withAccess(when {
+        vectorState == VectorSafetyState.CONTAMINATED -> R.string.vector_contaminated
+        checkingVector -> R.string.vector_checking
+        vectorState == VectorSafetyState.RESTARTED -> R.string.vector_restarted
+        vectorState == VectorSafetyState.HEALTHY -> R.string.vector_healthy
+        vectorState == VectorSafetyState.NO_ROOT -> R.string.vector_no_root
+        else -> R.string.vector_unknown
+    })
+
     private fun resetCrashGuard() {
-        guardResetting = true
-        guardResetControl.setEnabled(false)
-        Thread(
-                Runnable {
-                    var resetSaved = false
-                    var reloaded = false
-                    try {
-                        resetSaved =
-                            prefs
-                                .edit()
-                                .putString("guard_reset_token", UUID.randomUUID().toString())
-                                .putBoolean("enabled", false)
-                                .commit()
-                        if (resetSaved) {
-                            // 非 root 環境でもトークン保存が成功していればリセット予約自体は完了扱いとする。
-                            runCatching {
-                                val process =
-                                    ProcessBuilder(
-                                            "su",
-                                            "-c",
-                                            "p1=$(pidof com.fujitsu.mobile_phone.fjhome); " +
-                                                "p2=$(pidof com.android.systemui); " +
-                                                "[ -n \"\$p1\$p2\" ] && kill -TERM \$p1 \$p2",
-                                        )
-                                        .redirectErrorStream(true)
-                                        .redirectOutput(File("/dev/null"))
-                                        .start()
-                                if (!process.waitFor(15, TimeUnit.SECONDS)) process.destroyForcibly()
-                                else reloaded = process.exitValue() == 0
-                            }
-                        }
-                    } catch (ignored: Exception) {}
-                    val outcome = evaluateGuardResetOutcome(resetSaved, reloaded)
-                    runOnUiThread(
-                        Runnable {
-                            if (isFinishing() || isDestroyed()) return@Runnable
-                            val reserved = outcome != GuardResetOutcome.SAVE_FAILED
-                            guardResetting = reserved
-                            guardResetControl.setEnabled(!reserved)
-                            if (outcome == GuardResetOutcome.SCHEDULED_MANUAL_RESTART) {
-                                guardSummary.setText(getString(R.string.guard_reset_scheduled))
-                            }
-                            val messageRes =
-                                when (outcome) {
-                                    GuardResetOutcome.RELOADED -> R.string.guard_reloaded
-                                    GuardResetOutcome.SCHEDULED_MANUAL_RESTART -> R.string.guard_reset_scheduled
-                                    GuardResetOutcome.SAVE_FAILED -> R.string.guard_reload_failed
-                                }
-                            AlertDialog.Builder(this)
-                                .setTitle(getString(R.string.guard_title))
-                                .setMessage(getString(messageRes))
-                                .setPositiveButton(getString(R.string.close), null)
-                                .show()
-                        },
-                    )
-                },
-                "ArrowsBarGuardReset",
-            )
-            .start()
+        if (checkingVector || !VectorSafetyGate.allowsHostRestart(vectorState)) return
+        checkVector(reset = true)
+    }
+
+    private fun checkVector(reset: Boolean = false) {
+        if (checkingVector) return
+        checkingVector = true
+        refreshStatus()
+        val app = applicationContext
+        VectorDiagnostics.worker.execute {
+            var saved = false
+            var reloaded = false
+            var access: RootAccess? = null
+            val result = runCatching {
+                val session = ServerProperties.bootSession(app)
+                val initial = VectorDiagnostics.baseline(app, session)
+                val verified = VectorDiagnostics.inspect(app) { access = it }
+                val current = ServerProperties.read(session)
+                val state = VectorSafetyGate.state(
+                    initial, current, verified, verified?.daemon,
+                    rootUnavailable = VectorDiagnostics.saved(app) == "$session NO_ROOT",
+                )
+                if (reset && verified != null && VectorSafetyGate.allowsHostRestart(state)) {
+                    saved = prefs.edit()
+                        .putString("guard_reset_token", UUID.randomUUID().toString())
+                        .putBoolean("enabled", false)
+                        .commit()
+                    if (saved) reloaded = VectorDiagnostics.restartHosts(app, verified) { access = it }
+                    if (saved && !reloaded) {
+                        val report = VectorDiagnostics.saved(app)
+                        val last = VectorInspection.decode(report)
+                        return@runCatching VectorSafetyGate.state(
+                            initial, ServerProperties.read(session), last, last?.daemon,
+                            rootUnavailable = report == "$session NO_ROOT",
+                        )
+                    }
+                }
+                state
+            }.getOrElse {
+                if (VectorInspection.decode(VectorDiagnostics.saved(app))?.state == VectorSafetyState.CONTAMINATED)
+                    VectorSafetyState.CONTAMINATED else VectorSafetyState.UNKNOWN
+            }
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                checkingVector = false
+                vectorAccess = access
+                vectorState = result
+                if (reset) guardResetting = saved && VectorSafetyGate.allowsHostRestart(result)
+                refreshStatus()
+                if (!reset) return@post
+                val message = if (!VectorSafetyGate.allowsHostRestart(result)) vectorMessage() else {
+                    withAccess(when (evaluateGuardResetOutcome(saved, reloaded)) {
+                        GuardResetOutcome.RELOADED -> R.string.guard_reloaded
+                        GuardResetOutcome.SCHEDULED_MANUAL_RESTART -> R.string.guard_reset_scheduled
+                        GuardResetOutcome.SAVE_FAILED -> R.string.guard_reload_failed
+                    })
+                }
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.guard_title)
+                    .setMessage(message)
+                    .setPositiveButton(R.string.close, null)
+                    .show()
+            }
+        }
     }
 
     private fun protectionBlocked(): Boolean {
@@ -438,43 +485,17 @@ class MainActivity : Activity() {
     }
 
     private fun checkRoot() {
-        Thread(
-                Runnable {
-                    var result: String?
-                    try {
-                        val process =
-                            ProcessBuilder("su", "-c", "id; cat /proc/self/attr/current")
-                                .redirectErrorStream(true)
-                                .start()
-                        result = process.inputStream.use { input ->
-                            if (!process.waitFor(15, TimeUnit.SECONDS)) {
-                                process.destroyForcibly()
-                                getString(R.string.root_timeout)
-                            } else String(input.readAllBytes())
-                        }
-                    } catch (error: Exception) {
-                        result = error.toString()
-                    }
-                    val message: String? = result
-                    runOnUiThread(
-                        Runnable {
-                            if (!isFinishing() && !isDestroyed())
-                                AlertDialog.Builder(this)
-                                    .setTitle(getString(R.string.root_status))
-                                    .setMessage(message)
-                                    .setPositiveButton(getString(R.string.close), null)
-                                    .show()
-                                    .findViewById<android.widget.TextView>(android.R.id.message)
-                                    ?.apply {
-                                        setLineSpacing(4 * resources.displayMetrics.density, 1f)
-                                        setTextIsSelectable(true)
-                                    }
-                        },
-                    )
-                },
-                "ArrowsBarRootCheck",
-            )
-            .start()
+        VectorDiagnostics.worker.execute {
+            val access = VectorDiagnostics.checkRoot()
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.root_status)
+                    .setMessage(access.message)
+                    .setPositiveButton(R.string.close, null)
+                    .show()
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -497,6 +518,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        checkVector()
         handler.post(refresh)
     }
 

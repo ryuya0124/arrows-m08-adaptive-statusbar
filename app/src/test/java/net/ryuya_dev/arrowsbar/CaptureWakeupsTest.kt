@@ -112,6 +112,40 @@ class CaptureWakeupsTest {
     }
 
     @Test
+    fun missedUnlockResumesWithoutAnyFurtherLayoutOrScreenEvent() {
+        val clock = Clock()
+        var locked = true
+        var checks = 0
+        var captures = 0
+        lateinit var loop: CaptureWakeups
+        loop = CaptureWakeups(clock::post, clock::remove, recheck = {
+            checks++
+            val availability = DisplayAvailability(true, locked)
+            loop.watchDisplay(availability.needsRecheck(true, true, true, false))
+            if (availability.canSample) loop.request()
+        }) {
+            if (!locked) captures++
+            loop.afterTurn(!locked, true, true, false, 100)
+        }
+        loop.watchDisplay(true)
+        repeat(30) {
+            loop.request()
+            loop.watchDisplay(true)
+            clock.advance(100)
+        }
+        assertEquals(3, checks)
+        assertEquals(0, captures)
+        assertEquals(1, clock.jobs.size)
+        locked = false
+        clock.advance(1200)
+        assertEquals(4, checks)
+        assertEquals(3, captures)
+        loop.watchDisplay(true)
+        loop.close()
+        assertTrue(clock.jobs.isEmpty())
+    }
+
+    @Test
     fun paletteWaitUsesCompletionInsteadOfSpinningAndCoalescesRapidRequests() {
         val clock = Clock()
         var turns = 0
