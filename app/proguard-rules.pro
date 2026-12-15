@@ -1,0 +1,16 @@
+# ネイティブコード、マニフェスト、Vector から直接参照される境界を保持する。
+-optimizationpasses 5
+-allowaccessmodification
+-repackageclasses 'net.ryuya_dev.arrowsbar.o'
+-keep class net.ryuya_dev.arrowsbar.HookEntry { *; }
+-keep class net.ryuya_dev.arrowsbar.ArrowsBarApplication { *; }
+-keep class net.ryuya_dev.arrowsbar.ConfigProvider { *; }
+-keep class net.ryuya_dev.arrowsbar.BootReceiver { *; }
+-keep class net.ryuya_dev.arrowsbar.MainActivity { *; }
+-keep class net.ryuya_dev.arrowsbar.PatternActivity { *; }
+-keep class net.ryuya_dev.arrowsbar.AboutActivity { *; }
+-keep class net.ryuya_dev.arrowsbar.LicensesActivity { *; }
+-keep class io.github.libxposed.service.** { *; }
+-keepclasseswithmembers,includedescriptorclasses class org.luckypray.dexkit.** { native <methods>; }
+-dontwarn io.github.libxposed.**
+-dontwarn org.luckypray.dexkit.**

@@ -1,0 +1,32 @@
+<resources>
+  <item type="id" name="battery_icon_only_status_bar" />
+  <item type="id" name="battery_icon_only_quick_panel" />
+  <item type="id" name="fade_duration_slider" />
+  <item type="id" name="fade_duration_value" />
+  <item type="id" name="guard_reset" />
+  <item type="id" name="module_enabled" />
+  <item type="id" name="motion_enabled" />
+  <item type="id" name="settings_tabs" />
+  <item type="id" name="license_search" />
+  <item type="id" name="license_list" />
+  <item type="id" name="license_text" />
+  <item type="id" name="color_grouping" />
+  <item type="id" name="notification_icon_style" />
+  <item type="id" name="battery_icon_only_summary" />
+  <item type="id" name="color_advanced_toggle" />
+  <item type="id" name="color_advanced_summary" />
+  <item type="id" name="color_advanced_content" />
+  <item type="id" name="status_details_toggle" />
+  <item type="id" name="status_details_content" />
+  <item type="id" name="developer_tools_toggle" />
+  <item type="id" name="developer_tools_content" />
+  <item type="id" name="color_targets" />
+  <item type="id" name="update_rate" />
+  <item type="id" name="hysteresis_slider" />
+  <item type="id" name="ui_theme" />
+  <item type="id" name="status_summary" />
+  <item type="id" name="module_note" />
+  <item type="id" name="grouping_note" />
+  <item type="id" name="color_preview" />
+  <item type="id" name="background_algorithm" />
+</resources>
