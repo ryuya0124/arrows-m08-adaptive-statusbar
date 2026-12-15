@@ -38,6 +38,7 @@ class LicensesActivity : Activity() {
     private var first = 0
     private var offset = 0
 
+    private var detailBackRegistered = false
     private val detailBack = OnBackInvokedCallback { showCatalog() }
 
     override fun onCreate(state: Bundle?) {
@@ -95,7 +96,10 @@ class LicensesActivity : Activity() {
     }
 
     private fun showCatalog() {
-        if (selected != null) onBackInvokedDispatcher.unregisterOnBackInvokedCallback(detailBack)
+        if (detailBackRegistered) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(detailBack)
+            detailBackRegistered = false
+        }
         selected = null
         detail = null
         root.removeViews(1, root.childCount - 1)
@@ -249,8 +253,12 @@ class LicensesActivity : Activity() {
         rememberPosition()
         catalog = null
         selected = item
-        if (!intent.hasExtra("library")) onBackInvokedDispatcher.registerOnBackInvokedCallback(
-            OnBackInvokedDispatcher.PRIORITY_DEFAULT, detailBack)
+        if (!intent.hasExtra("library") && !detailBackRegistered) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, detailBack,
+            )
+            detailBackRegistered = true
+        }
         window.insetsController?.hide(Type.ime())
         root.removeViews(1, root.childCount - 1)
         toolbar.title = item.title

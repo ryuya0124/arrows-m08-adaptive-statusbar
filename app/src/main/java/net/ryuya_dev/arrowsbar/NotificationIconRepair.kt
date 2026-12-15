@@ -71,10 +71,10 @@ internal object NotificationIconRepair {
         val refresh = owner.compatibleDeclaredMethod("updateDrawable", Boolean::class.javaPrimitiveType)
             .apply { isAccessible = true }
         val parameters = DexSymbols.iconParameters(loader)
-        val drawable = if (parameters != null) {
-            check(parameters.lastOrNull() == bound.type)
-            owner.compatibleDeclaredMethod("getIcon", *parameters)
-        } else {
+        val cached = parameters?.takeIf { it.lastOrNull() == bound.type }?.let {
+            runCatching { owner.compatibleDeclaredMethod("getIcon", *it) }.getOrNull()
+        }
+        val drawable = cached ?: run {
             // 解析できない端末では、戻り値と引数を検証できる既知の形式だけを許可する。
             try {
                 owner.compatibleDeclaredMethod("getIcon", Context::class.java, Context::class.java, bound.type)
@@ -132,7 +132,7 @@ internal object NotificationIconRepair {
             return null
         val style = mode
         val key = Key(
-            app.sourceDir, app.icon, width, height, resources.displayMetrics.densityDpi,
+            app.sourceDir ?: app.packageName, app.icon, width, height, resources.displayMetrics.densityDpi,
             resources.configuration.locales.toLanguageTags(), style,
         )
         cache.get(key)?.let { return it.mask }
@@ -207,6 +207,7 @@ internal object NotificationIconRepair {
         if (mode == style) return
         mode = style
         contract?.let(::refreshRepaired)
+        refreshVisible()
     }
 
     private fun refreshRepaired(fields: Contract) {

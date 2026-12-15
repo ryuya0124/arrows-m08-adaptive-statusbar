@@ -28,6 +28,7 @@ class ColorPreview(context: Context?) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
+        if (width <= 0 || height <= 0) return
         super.onDraw(canvas)
         val d = minOf(resources.displayMetrics.density, width / 288f)
         val w = getWidth().toFloat()

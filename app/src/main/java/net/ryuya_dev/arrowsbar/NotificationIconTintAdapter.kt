@@ -1,5 +1,6 @@
 package net.ryuya_dev.arrowsbar
 
+import android.os.Looper
 import android.view.View
 import android.widget.ImageView
 import net.ryuya_dev.arrowsbar.dex.compatibleDeclaredField
@@ -37,6 +38,7 @@ internal object NotificationIconTintAdapter {
                 Int::class.javaPrimitiveType,
                 object : HookCallback() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (Looper.myLooper() !== Looper.getMainLooper()) return
                         if (painting) return
                         val state = colors[param.thisObject] ?: return
                         val native = param.args.firstOrNull() as? Int ?: return

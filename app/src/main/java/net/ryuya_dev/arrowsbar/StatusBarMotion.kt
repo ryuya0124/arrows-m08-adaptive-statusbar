@@ -72,7 +72,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     private val keyguardListener = KeyguardManager.KeyguardLockedStateListener { locked ->
         if (locked) cancel("keyguard")
     }
-    private var overlay: Overlay? = null
+    @Volatile private var overlay: Overlay? = null
     private var preparingOverlay = false
     private var prepareFailed = false
     private val prepareOverlay = Runnable {
@@ -110,7 +110,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     }
     private val origin: IntArray = IntArray(2)
     private var timing: MotionTiming? = null
-    private var opacityScheduled: Boolean = false
+    @Volatile private var opacityScheduled: Boolean = false
     @Volatile private var colorSource: MotionPalette.Source? = MotionPalette.Source.SCREEN
     private val opacityFrame: FrameCallback = FrameCallback { frameTime: Long ->
         this.animateOpacity(frameTime)
@@ -120,18 +120,18 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     private var enabled: Boolean = false
     private var closed: Boolean = false
     private var failed: Boolean = false
-    private var updates: Long = 0
-    private var handoffs: Long = 0
-    private var completed: Long = 0
+    @Volatile private var updates: Long = 0
+    @Volatile private var handoffs: Long = 0
+    @Volatile private var completed: Long = 0
     @Volatile private var draws: Long = 0
     @Volatile private var colorSpans: Int = 0
     @Volatile private var textPalette: Int = 0
-    private var reason: String = "waiting for FjHome"
+    @Volatile private var reason: String = "waiting for FjHome"
     private val endpoint: IBinder =
         object : Binder() {
             override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
                 if (code != IBinder.FIRST_CALL_TRANSACTION) return false
-                if (Binder.getCallingUid() != launcherUid)
+                if (launcherUid < 0 || Binder.getCallingUid() != launcherUid)
                     throw SecurityException("FjHome required")
                 val frame = MotionFrame.read(data!!)
                 pending.accumulateAndGet(
@@ -145,12 +145,12 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
 
     init {
         this.root = root
-        root.addOnLayoutChangeListener(layoutListener)
+        val display = checkNotNull(root.display) { "Display unavailable" }
         this.main = main
         this.motionChanged = motionChanged
         val windowType =
             Reflect.getStaticIntField(LayoutParams::class.java, "TYPE_STATUS_BAR_SUB_PANEL")
-        context = root.getContext().createWindowContext(root.getDisplay(), windowType, null)
+        context = root.getContext().createWindowContext(display, windowType, null)
         power = context.getSystemService(PowerManager::class.java)
         keyguard = context.getSystemService(KeyguardManager::class.java)
         launcherUid = runCatching { context.packageManager.getPackageUid("com.fujitsu.mobile_phone.fjhome", 0) }.getOrDefault(-1)
@@ -158,6 +158,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
             checkNotNull(context.getSystemService<WindowManager?>(WindowManager::class.java)) {
                 "WindowManager unavailable"
             }
+        root.addOnLayoutChangeListener(layoutListener)
     }
 
     fun registration(): Bundle {
@@ -483,6 +484,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     fun nativeArea(view: View): Rect? = nativeAreas[view]
 
     fun mappedArea(area: Rect): Rect? {
+        if (root.width <= 0 || root.height <= 0) return null
         val f = track.current()
         if (!active || f == null) return Rect(area)
         val bounds =
@@ -514,6 +516,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
         if (!active || frame == null) return false
         val width = root.width
         val height = root.height
+        if (width <= 0 || height <= 0) return false
         if (colorSource == MotionPalette.Source.SCREEN) {
             out.set(origin[0], origin[1], origin[0] + width, origin[1] + height)
             return true
@@ -612,6 +615,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     }
 
     fun status(): String? {
+        val currentOverlay = overlay
         return ("Motion: " +
             reason +
             "; frames=" +
@@ -625,7 +629,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
             "; opacity callbacks=" +
             (if (opacityScheduled) 1 else 0) +
             "; moving opacity=" +
-            (if (overlay == null) 0f else overlay!!.opacity) +
+            (currentOverlay?.opacity ?: 0f) +
             "; palette=" +
             colorSource +
             "; color spans=" +
@@ -648,7 +652,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
     }
 
     private inner class Overlay : View(context) {
-        @JvmField var opacity: Float = 0f
+        @Volatile @JvmField var opacity: Float = 0f
         private val clip: Path = Path()
 
         init {
@@ -671,6 +675,7 @@ class StatusBarMotion(root: View, main: Handler, motionChanged: Consumer<Boolean
         }
 
         fun drawBar(canvas: Canvas) {
+            if (root.width <= 0 || root.height <= 0) return
             check(canvas.isHardwareAccelerated()) { "Hardware canvas required" }
             val alpha = Math.round(255 * opacity)
             if (!active || leaves!!.isEmpty() || track.current() == null || alpha <= 0) return

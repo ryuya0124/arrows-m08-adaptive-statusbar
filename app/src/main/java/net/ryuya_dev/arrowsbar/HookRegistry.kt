@@ -33,11 +33,15 @@ object HookRegistry {
     }
 
     /** 一部の登録に失敗した場合は同じ機能のフックだけを巻き戻す。 */
-    internal fun lifecycle(vararg callbacks: Pair<Method, HookCallback>) {
+    internal fun lifecycle(vararg callbacks: Pair<Method, HookCallback>) = register(lifecycle, callbacks)
+
+    internal fun hooks(vararg callbacks: Pair<Method, HookCallback>) = register(hooks, callbacks)
+
+    private fun register(destination: MutableList<Unhook?>, callbacks: Array<out Pair<Method, HookCallback>>) {
         val installed = mutableListOf<Unhook?>()
         try {
             for ((method, callback) in callbacks) installed.add(Hooks.hook(method, callback))
-            lifecycle.addAll(installed)
+            destination.addAll(installed)
         } catch (error: Throwable) {
             clear(installed)
             throw error

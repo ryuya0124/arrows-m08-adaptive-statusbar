@@ -1,10 +1,12 @@
 package net.ryuya_dev.arrowsbar
 
+import android.os.Looper
 import android.view.View
 import net.ryuya_dev.arrowsbar.dex.compatibleDeclaredField
 import net.ryuya_dev.arrowsbar.dex.compatibleDeclaredMethod
 import net.ryuya_dev.arrowsbar.hook.HookCallback
 import net.ryuya_dev.arrowsbar.hook.HookCallback.MethodHookParam
+import net.ryuya_dev.arrowsbar.hook.Hooks
 import net.ryuya_dev.arrowsbar.hook.Reflect
 import java.lang.reflect.Modifier
 import java.util.ArrayList
@@ -16,7 +18,7 @@ object ModernTintAdapter {
     private val standard: MutableMap<View?, IntArray?> = WeakHashMap<View?, IntArray?>()
     private val applied: MutableMap<View?, Int?> = WeakHashMap<View?, Int?>()
     private var applying: Boolean = false
-    private var type: Class<*>? = null
+    @Volatile private var type: Class<*>? = null
     private var dispatcher: Class<*>? = null
     private var dependency: Class<*>? = null
 
@@ -54,74 +56,52 @@ object ModernTintAdapter {
 
     @JvmStatic
     fun install(loader: ClassLoader?) {
-        ModernTintAdapter.type =
-            Reflect.findClass(
-                "com.android.systemui.statusbar.pipeline.shared.ui.view.ModernStatusBarView",
-                loader,
-            )
-        ModernTintAdapter.dispatcher =
-            Reflect.findClass("com.android.systemui.plugins.DarkIconDispatcher", loader)
-        ModernTintAdapter.dependency = Reflect.findClass("com.android.systemui.Dependency", loader)
-        HookRegistry.hook(
-            ModernTintAdapter.type,
-            "onDarkChangedWithContrast",
-            ArrayList::class.java,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            object : HookCallback() {
+        val owner = Reflect.findClass(
+            "com.android.systemui.statusbar.pipeline.shared.ui.view.ModernStatusBarView", loader,
+        )
+        val darkDispatcher = Reflect.findClass("com.android.systemui.plugins.DarkIconDispatcher", loader)
+        val dependencyType = Reflect.findClass("com.android.systemui.Dependency", loader)
+        val darkChanged = owner.compatibleDeclaredMethod(
+            "onDarkChangedWithContrast", ArrayList::class.java, Integer.TYPE, Integer.TYPE,
+        )
+        val staticColor = owner.compatibleDeclaredMethod("setStaticDrawableColor", Integer.TYPE, Integer.TYPE)
+        HookRegistry.hooks(
+            darkChanged to object : HookCallback() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    if (ModernTintAdapter.applying) return
-                    val view: View? = param.thisObject as View?
-                    val color: Int =
-                        Reflect.callStaticMethod(
-                            ModernTintAdapter.dispatcher!!,
-                            "getTint",
-                            param!!.args!![0],
-                            view,
-                            param!!.args!![1],
-                        ) as Int
-                    val inverse: Int =
-                        Reflect.callStaticMethod(
-                            ModernTintAdapter.dispatcher!!,
-                            "getInverseTint",
-                            param!!.args!![0],
-                            view,
-                            param!!.args!![2],
-                        ) as Int
-                    ModernTintAdapter.standard.put(view, intArrayOf(color, inverse))
+                    if (param.hasThrowable() || Looper.myLooper() !== Looper.getMainLooper()) return
+                    if (applying || type !== owner) return
+                    val view = param.thisObject as? View ?: return
+                    val color = Reflect.callStaticMethod(
+                        darkDispatcher, "getTint", param.args[0], view, param.args[1],
+                    ) as Int
+                    val inverse = Reflect.callStaticMethod(
+                        darkDispatcher, "getInverseTint", param.args[0], view, param.args[2],
+                    ) as Int
+                    standard[view] = intArrayOf(color, inverse)
                     // 純正側は直接バインディングを更新するので、描画前に適応色を戻す。
-                    val adaptive = ModernTintAdapter.applied.get(view)
-                    if (adaptive != null) ModernTintAdapter.paint(view, adaptive)
+                    applied[view]?.let { paint(view, it) }
                 }
             },
-        )
-        HookRegistry.hook(
-            ModernTintAdapter.type,
-            "setStaticDrawableColor",
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            object : HookCallback() {
+            staticColor to object : HookCallback() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (!ModernTintAdapter.applying) {
-                        val view: View? = param.thisObject as View?
-                        ModernTintAdapter.standard.put(
-                            view,
-                            intArrayOf(param!!.args!![0] as Int, param!!.args!![1] as Int),
-                        )
-                        val adaptive = ModernTintAdapter.applied.get(view)
-                        if (adaptive != null) {
-                            param!!.args!![0] = adaptive
-                            param!!.args!![1] = adaptive xor 0x00ffffff
-                        }
-                    }
+                    if (param.hasThrowable() || Looper.myLooper() !== Looper.getMainLooper()) return
+                    if (applying || type !== owner) return
+                    val view = param.thisObject as? View ?: return
+                    standard[view] = intArrayOf(param.args[0] as Int, param.args[1] as Int)
+                    val adaptive = applied[view] ?: return
+                    param.args[0] = adaptive
+                    param.args[1] = adaptive xor 0x00ffffff
                 }
             },
         )
+        dispatcher = darkDispatcher
+        dependency = dependencyType
+        type = owner
     }
 
     @JvmStatic
     fun supports(view: View?): Boolean {
-        return ModernTintAdapter.type != null && ModernTintAdapter.type!!.isInstance(view)
+        return type?.isInstance(view) == true
     }
 
     @JvmStatic
@@ -134,9 +114,12 @@ object ModernTintAdapter {
 
     @JvmStatic
     fun reset() {
-        ModernTintAdapter.standard.clear()
-        ModernTintAdapter.applied.clear()
-        ModernTintAdapter.type = null
+        applied.keys.toList().forEach { view -> runCatching { restore(view) }.onFailure(Hooks::log) }
+        standard.clear()
+        applied.clear()
+        type = null
+        dispatcher = null
+        dependency = null
     }
 
     @JvmStatic

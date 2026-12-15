@@ -50,6 +50,10 @@ class CrashGuard private constructor(context: Context) {
         val receiver = synchronized(receiverLock) {
             unlockReceiver.also { unlockReceiver = null }
         } ?: return
+        unregisterUnlockReceiver(receiver)
+    }
+
+    private fun unregisterUnlockReceiver(receiver: BroadcastReceiver) {
         try {
             context.unregisterReceiver(receiver)
         } catch (_: IllegalArgumentException) {
@@ -153,6 +157,8 @@ class CrashGuard private constructor(context: Context) {
                 IntentFilter(Intent.ACTION_USER_UNLOCKED),
                 Context.RECEIVER_NOT_EXPORTED,
             )
+            // 登録中に retire が参照を消した場合も、登録した実体を確実に解除する。
+            if (synchronized(receiverLock) { retired }) unregisterUnlockReceiver(receiver)
         } catch (error: Throwable) {
             synchronized(receiverLock) {
                 if (unlockReceiver === receiver) unlockReceiver = null
@@ -172,7 +178,7 @@ class CrashGuard private constructor(context: Context) {
                 Runnable {
                     for (attempt in 0..2) {
                         try {
-                            callConfigProvider(context, "guard_status", null, result)
+                            ConfigProviderClient.call(context, "guard_status", null, result)
                             return@Runnable
                         } catch (error: Throwable) {
                             if (attempt == 2) Hooks.log("ArrowsBar: guard status unavailable: " + error)
@@ -209,7 +215,7 @@ class CrashGuard private constructor(context: Context) {
                         ?.isUserUnlocked() == true)
                 ) {
                     try {
-                        val config = callConfigProvider(context, "config", null, null)
+                        val config = ConfigProviderClient.call(context, "config", null, null)
                         if (config != null) reset = config.getString("guard_reset_token", "")
                     } catch (ignored: Throwable) {
                     }
@@ -270,22 +276,12 @@ class CrashGuard private constructor(context: Context) {
                             val data = Bundle()
                             data.putBoolean("blocked", true)
                             data.putString("cause", "guard_error")
-                            callConfigProvider(context, "guard_status", null, data)
+                            ConfigProviderClient.call(context, "guard_status", null, data)
                         } catch (ignored: Throwable) {}
                     },
                     "ArrowsBarGuardFailure",
                 )
                 .start()
         }
-
-        /** モジュール更新時の道連れ終了を避けるため unstable client 経由で ConfigProvider を呼び出す。 */
-        private fun callConfigProvider(
-            context: Context,
-            method: String,
-            arg: String?,
-            extras: Bundle?,
-        ): Bundle? =
-            context.contentResolver.acquireUnstableContentProviderClient(ConfigProvider.URI!!)
-                ?.use { client -> client.call(method, arg, extras) }
     }
 }

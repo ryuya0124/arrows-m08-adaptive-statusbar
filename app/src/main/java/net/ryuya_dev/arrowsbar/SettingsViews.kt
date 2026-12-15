@@ -251,7 +251,10 @@ internal class SettingsViews(
             })
         }
         group.check(group.getChildAt(selected).id)
-        group.setOnCheckedChangeListener { _, id -> choose(group.indexOfChild(group.findViewById(id))) }
+        group.setOnCheckedChangeListener { _, id ->
+            val index = group.indexOfChild(group.findViewById(id))
+            if (index >= 0) choose(index)
+        }
     }
 
     fun button(parent: LinearLayout, label: Int, action: () -> Unit) = Button(context).apply {

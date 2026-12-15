@@ -99,8 +99,8 @@ internal class LauncherSurfaces(
         val id = owner.task(target) ?: return
         val bounds = Reflect.getObjectField(target, "screenSpaceBounds") as? Rect ?: return
         if (bounds.isEmpty) return
-        val local = Reflect.getObjectField(target, "localBounds") as? Rect
-        val position = Reflect.getObjectField(target, "position") as? Point
+        val local = runCatching { Reflect.getObjectField(target, "localBounds") }.getOrNull() as? Rect
+        val position = runCatching { Reflect.getObjectField(target, "position") }.getOrNull() as? Point
         if (trackedTargets[leash]?.taskId == id) return
         trackedTargets[leash] = TrackedTarget(id, Reflect.getIntField(target, "mode"), Rect(bounds),
             local?.left ?: position?.x ?: bounds.left, local?.top ?: position?.y ?: bounds.top)
@@ -138,7 +138,7 @@ internal class LauncherSurfaces(
                     try {
                         when (name) {
                             "apply" -> commit(chain.thisObject!!)
-                            "applyTransactionOnDraw" -> if (result == true) commit(chain.args[0]!!)
+                            "applyTransactionOnDraw" -> if (result == true) chain.args[0]?.let(::commit)
                             else -> update(chain.thisObject!!, name, matrixObject, chain.args)
                         }
                     } catch (error: Throwable) {
@@ -182,13 +182,15 @@ internal class LauncherSurfaces(
                 change.positioned = true
             }
             "setMatrix", "setScale" -> {
-                change.useMatrix = matrixObject
                 if (matrixObject) {
-                    change.matrix.set(args[1] as Matrix)
+                    val matrix = args[1] as? Matrix ?: return
+                    change.useMatrix = true
+                    change.matrix.set(matrix)
                     change.matrix.getValues(values)
                     change.x = values[Matrix.MTRANS_X]
                     change.y = values[Matrix.MTRANS_Y]
                 } else {
+                    change.useMatrix = false
                     change.scaleX = args[1] as Float
                     change.scaleY = args.last() as Float
                 }

@@ -17,9 +17,14 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.Switch
 import android.widget.TextView
+import java.io.File
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
+
+internal fun resolveLanguageIndex(languageTag: String, tags: List<String>): Int =
+    tags.indexOf(Locale.forLanguageTag(languageTag).language).coerceAtLeast(0)
 
 class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
@@ -51,6 +56,7 @@ class MainActivity : Activity() {
 
     public override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        guardResetting = state?.getBoolean("guardResetting") ?: false
         prefs = getSharedPreferences("config", MODE_PRIVATE)
         if (protectionBlocked() || intent.getBooleanExtra("disable", false)) {
             prefs.edit { putBoolean("enabled", false) }
@@ -277,7 +283,7 @@ class MainActivity : Activity() {
         log.addView(details, LayoutParams(-1, -2))
         ui.button(log, R.string.copy_status) {
             val clipboard = getSystemService(android.content.ClipboardManager::class.java)
-            clipboard.setPrimaryClip(android.content.ClipData.newPlainText(getString(R.string.status_details), details.text))
+            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText(getString(R.string.status_details), details.text))
         }
         val guard = ui.card(parent, R.string.guard_title)
         guardSummary = ui.note(guard)
@@ -333,8 +339,8 @@ class MainActivity : Activity() {
         val tags = listOf("", "ja", "en")
         val names = listOf(getString(R.string.system_default), "日本語", "English")
         val locales = getSystemService(LocaleManager::class.java)
-        val current = locales.applicationLocales.toLanguageTags()
-        ui.dropdown(settings, R.string.language, names, tags.indexOf(current).coerceAtLeast(0)) { index ->
+        val current = locales.applicationLocales.get(0)?.language.orEmpty()
+        ui.dropdown(settings, R.string.language, names, resolveLanguageIndex(current, tags)) { index ->
             locales.applicationLocales = LocaleList.forLanguageTags(tags[index])
         }
         ui.divider(settings)
@@ -384,11 +390,14 @@ class MainActivity : Activity() {
                                     ProcessBuilder(
                                             "su",
                                             "-c",
-                                            "kill -TERM $(pidof com.fujitsu.mobile_phone.fjhome) $(pidof com.android.systemui)",
+                                            "p1=$(pidof com.fujitsu.mobile_phone.fjhome); " +
+                                                "p2=$(pidof com.android.systemui); " +
+                                                "[ -n \"\$p1\$p2\" ] && kill -TERM \$p1 \$p2",
                                         )
                                         .redirectErrorStream(true)
+                                        .redirectOutput(File("/dev/null"))
                                         .start()
-                                if (!process.waitFor(15, TimeUnit.SECONDS)) process.destroy()
+                                if (!process.waitFor(15, TimeUnit.SECONDS)) process.destroyForcibly()
                                 else reloaded = process.exitValue() == 0
                             }
                         }
@@ -437,10 +446,12 @@ class MainActivity : Activity() {
                             ProcessBuilder("su", "-c", "id; cat /proc/self/attr/current")
                                 .redirectErrorStream(true)
                                 .start()
-                        if (!process.waitFor(15, TimeUnit.SECONDS)) {
-                            process.destroy()
-                            result = getString(R.string.root_timeout)
-                        } else result = String(process.getInputStream().readAllBytes())
+                        result = process.inputStream.use { input ->
+                            if (!process.waitFor(15, TimeUnit.SECONDS)) {
+                                process.destroyForcibly()
+                                getString(R.string.root_timeout)
+                            } else String(input.readAllBytes())
+                        }
                     } catch (error: Exception) {
                         result = error.toString()
                     }
@@ -478,6 +489,7 @@ class MainActivity : Activity() {
     }
 
     override fun onSaveInstanceState(out: Bundle) {
+        out.putBoolean("guardResetting", guardResetting)
         pages.save(out)
         ui.save(out)
         super.onSaveInstanceState(out)

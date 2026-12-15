@@ -13,6 +13,7 @@ import java.util.ArrayList
 import java.util.HashSet
 import java.util.function.Consumer
 import kotlin.jvm.JvmField
+import net.ryuya_dev.arrowsbar.HookRegistry
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -142,5 +143,27 @@ open class RegistrationTest {
             Hooks.attach(f.api(101)!!)
             fail()
         } catch (expected: IllegalStateException) {}
+    }
+
+    @Test fun colorHookGroupRollsBackWithoutRemovingEarlierHooks() {
+        val framework = Framework()
+        Hooks.attach(framework.api(102))
+        val callback = object : HookCallback() {}
+        val owner = Sample::class.java
+        try {
+            HookRegistry.hook(owner.getDeclaredMethod("untouched"), callback)
+            framework.failAt = 2
+            assertThrows(IllegalStateException::class.java) {
+                HookRegistry.hooks(
+                    owner.getDeclaredMethod("selected") to callback,
+                    owner.getDeclaredMethod("selected", Integer.TYPE) to callback,
+                )
+            }
+            assertEquals(1, framework.unhooked)
+            assertEquals(1, HookRegistry.colorCount())
+        } finally {
+            HookRegistry.clearColors()
+        }
+        assertEquals(2, framework.unhooked)
     }
 }

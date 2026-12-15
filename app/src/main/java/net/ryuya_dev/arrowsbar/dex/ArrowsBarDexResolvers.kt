@@ -64,7 +64,15 @@ internal object ArrowsBarDexResolvers {
         }, "ArrowsBarDex").start()
     }
 
-    private class Bindings : LinkedHashMap<String, String>() {
+    internal class Bindings : LinkedHashMap<String, String>() {
+        private var lastError: Throwable? = null
+
+        fun result(): Map<String, String> {
+            // 例外による空の結果を「未検出」として保存させない。
+            if (isEmpty()) lastError?.let { throw it }
+            return this
+        }
+
         fun bind(key: String, standard: String, type: ClassData?) {
             if (type == null) return
             put(key, type.name)
@@ -74,7 +82,7 @@ internal object ArrowsBarDexResolvers {
         fun method(alias: String, method: MethodData?) {
             if (method == null) return
             val signature = method.paramTypeNames.joinToString(",", "(", ")") {
-                if (it.endsWith("[]")) "[L${it.removeSuffix("[]")};" else it
+                DexSymbols.jvmTypeName(it)
             }
             put("${method.className}#$alias$signature", method.name)
         }
@@ -84,7 +92,10 @@ internal object ArrowsBarDexResolvers {
         }
 
         fun optional(block: () -> Unit) {
-            runCatching(block).onFailure(Hooks::log)
+            runCatching(block).onFailure {
+                lastError = it
+                Hooks.log(it)
+            }
         }
     }
 
@@ -165,7 +176,7 @@ internal object ArrowsBarDexResolvers {
                 method("getInverseTint", tints[1])
             }
         }
-    }
+    }.result()
 
     private fun icons(bridge: DexKitBridge) = Bindings().apply {
         val view = bridge.findClass { matcher { usingStrings("StatusBarIconView") } }.singleOrNull { c ->

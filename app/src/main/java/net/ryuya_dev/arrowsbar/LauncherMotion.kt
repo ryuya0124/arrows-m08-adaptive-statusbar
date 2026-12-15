@@ -13,6 +13,7 @@ import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
+import android.os.DeadObjectException
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -22,6 +23,7 @@ import android.view.SurfaceControl
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.WeakHashMap
+import java.util.concurrent.RejectedExecutionException
 import net.ryuya_dev.arrowsbar.dex.ArrowsBarDexResolvers as Names
 import net.ryuya_dev.arrowsbar.dex.compatibleDeclaredMethod
 import net.ryuya_dev.arrowsbar.hook.HookCallback
@@ -31,6 +33,15 @@ import net.ryuya_dev.arrowsbar.hook.Reflect
 
 /** 同一描画内ではホームの確定した座標を直接のサーフェス操作より優先する。 */
 internal enum class MotionSource { SURFACE, SIMULATOR, OVERVIEW, APPLIER }
+
+private class EndpointDisconnectedException : IllegalStateException("Motion endpoint disconnected")
+
+internal fun isEndpointDisconnect(error: Throwable): Boolean =
+    error is DeadObjectException || error is EndpointDisconnectedException
+
+internal fun checkEndpointTransaction(accepted: Boolean) {
+    if (!accepted) throw EndpointDisconnectedException()
+}
 
 /** FjHome の変換結果だけを読み取り、対象アプリの画像や名前は送信しない。 */
 internal class LauncherMotion(
@@ -60,7 +71,7 @@ internal class LauncherMotion(
     private var pendingAlpha = 0f
     private var pendingRadius = 0f
     private var pendingOpening = false
-    private val flush = Runnable { runCatching { publish() }.onFailure(::fail) }
+    private val flush = Runnable { runCatching { publish() }.onFailure(::handleTransmissionFailure) }
     private val retry = Runnable { refresh() }
     private val observer = object : ContentObserver(main) {
         override fun onChange(selfChange: Boolean, uri: Uri?) {
@@ -73,11 +84,21 @@ internal class LauncherMotion(
         refresh()
     }
 
+    private fun submitWorker(task: Runnable): Boolean {
+        if (retired || worker.isShutdown) return false
+        return try {
+            worker.execute(task)
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        }
+    }
+
     private fun refresh() {
         if (retired) return
         main.removeCallbacks(retry)
         val request = ++revision
-        worker.execute {
+        submitWorker {
             var wanted = true
             val binder = runCatching {
                 context.contentResolver.acquireUnstableContentProviderClient(ConfigProvider.URI!!)?.use {
@@ -206,10 +227,9 @@ internal class LauncherMotion(
         var alpha = 1f
         var radius = 0f
         var hasMatrix = false
+        var retired = false
     }
 
-    // scheduleApply 後は送信用の矩形へコピー済みなので、次回の行列と矩形を再利用できる。
-    private val recycled = ArrayDeque<Transform>()
     private val openingTasks = WeakHashMap<SurfaceControl, Int>()
     private val transactions = WeakHashMap<Any, ArrayList<Transform>>()
     private val properties = WeakHashMap<Any, Transform>()
@@ -247,37 +267,34 @@ internal class LauncherMotion(
             val surface = call.getResult() ?: return@observe
             val transforms = transactions.getOrPut(owner) { ArrayList(2) }
             val transform = transforms.firstOrNull { it.task == id }
-                ?: (recycled.removeLastOrNull() ?: Transform()).also {
+                ?: Transform().also {
                     it.task = id
                     it.layer = surfaces.layer(leash)
-                    it.hasMatrix = false
-                    it.crop.setEmpty()
-                    it.alpha = 1f
-                    it.radius = 0f
                     transforms.add(it)
                 }
             properties[surface] = transform
         }
         observe(props.checked("setMatrix", props, Matrix::class.java)) {
-            val transform = properties[it.thisObject] ?: return@observe
-            transform.matrix.set(it.args[0] as Matrix)
+            val transform = properties[it.thisObject]?.takeUnless { it.retired } ?: return@observe
+            transform.matrix.set(it.args[0] as? Matrix ?: return@observe)
             transform.hasMatrix = true
         }
         observe(props.checked("setWindowCrop", props, Rect::class.java)) {
-            val transform = properties[it.thisObject] ?: return@observe
+            val transform = properties[it.thisObject]?.takeUnless { it.retired } ?: return@observe
             val crop = it.args[0] as? Rect
             if (crop == null) transform.crop.setEmpty() else transform.crop.set(crop)
         }
         observe(props.checked("setAlpha", props, java.lang.Float.TYPE)) {
-            properties[it.thisObject]?.alpha = it.args[0] as Float
+            properties[it.thisObject]?.takeUnless { it.retired }?.alpha = it.args[0] as Float
         }
         observe(props.checked("setCornerRadius", props, java.lang.Float.TYPE)) {
-            properties[it.thisObject]?.radius = it.args[0] as Float
+            properties[it.thisObject]?.takeUnless { it.retired }?.radius = it.args[0] as Float
         }
         observe(type(Names.APPLIER).checked("scheduleApply", Void.TYPE, tx)) {
             val transforms = transactions.remove(it.args[0]) ?: return@observe
             for (transform in transforms) {
-                if (recycled.size < 4) recycled.addLast(transform)
+                // 旧プロパティから後続の変換へ書き込ませない。
+                transform.retired = true
                 if (!transform.hasMatrix || transform.crop.isEmpty) continue
                 transform.matrix.mapRect(transform.crop)
                 offer(transform.task, true, transform.crop, transform.alpha,
@@ -366,7 +383,7 @@ internal class LauncherMotion(
     private fun runHeartbeat() {
         val frame = last ?: return
         if (!connected() || !frame.interactive) return
-        worker.execute {
+        submitWorker {
             val available = runCatching {
                 context.getSystemService(PowerManager::class.java)?.isInteractive == true &&
                     context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
@@ -384,24 +401,40 @@ internal class LauncherMotion(
                         transmit(pulse)
                         last = pulse
                         arm(true)
-                    }.onFailure(::fail)
+                    }.onFailure(::handleTransmissionFailure)
                 } else finish()
             }
         }
     }
 
     private fun transmit(frame: MotionFrame) {
-        val binder = endpoint ?: return
+        val binder = endpoint ?: throw EndpointDisconnectedException()
+        if (!binder.isBinderAlive) throw EndpointDisconnectedException()
         val parcel = Parcel.obtain()
         try {
             frame.write(parcel)
-            check(binder.transact(IBinder.FIRST_CALL_TRANSACTION, parcel, null, IBinder.FLAG_ONEWAY))
+            checkEndpointTransaction(
+                binder.transact(IBinder.FIRST_CALL_TRANSACTION, parcel, null, IBinder.FLAG_ONEWAY),
+            )
+        } catch (_: DeadObjectException) {
+            throw EndpointDisconnectedException()
         } finally {
             parcel.recycle()
         }
     }
 
-    private fun finish() {
+    private fun handleTransmissionFailure(error: Throwable) {
+        if (isEndpointDisconnect(error)) handleDisconnect() else fail(error)
+    }
+
+    private fun handleDisconnect() {
+        if (retired) return
+        endpoint = null
+        disable()
+        refresh()
+    }
+
+    private fun finish(reconnect: Boolean = true) {
         pendingTask = -1
         deadline = 0L
         main.removeCallbacks(flush)
@@ -409,18 +442,20 @@ internal class LauncherMotion(
         main.removeCallbacks(timeout)
         val frame = last ?: return
         last = null
-        runCatching { transmit(frame.copy(time = SystemClock.uptimeMillis(), end = true)) }.onFailure(Hooks::log)
+        if (endpoint == null) return
+        runCatching { transmit(frame.copy(time = SystemClock.uptimeMillis(), end = true)) }.onFailure {
+            if (reconnect && isEndpointDisconnect(it)) handleDisconnect() else Hooks.log(it)
+        }
     }
 
     private fun disable() {
-        finish()
+        finish(reconnect = false)
         endpoint = null
         handles.forEach { runCatching(it::unhook).onFailure(Hooks::log) }
         handles.clear()
         transactions.clear()
         properties.clear()
         openingTasks.clear()
-        recycled.clear()
         surfaces.clear()
         overview = null
         touching = false

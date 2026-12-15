@@ -36,7 +36,9 @@ internal object BatteryIconOnly {
     private fun selected(view: View): Boolean {
         val hierarchy = generateSequence(view) { it.parent as? View }.toList()
         val ids = hierarchy.map { node ->
-            if (node.id == View.NO_ID) "" else runCatching { node.resources.getResourceEntryName(node.id) }.getOrDefault("")
+            val rawId = node.id
+            if ((rawId ushr 24) == 0 || (rawId ushr 24) == 0xff) ""
+            else runCatching { node.resources.getResourceEntryName(rawId) }.getOrDefault("")
         }
         return when (BatteryIconOnlyPolicy.classifySurface(ids, hierarchy.map { it.javaClass.name })) {
             Surface.STATUS_BAR -> bar
@@ -70,7 +72,7 @@ internal object BatteryIconOnly {
                 mode.setInt(param.thisObject, original)
             }
         })
-        meter = type
+        synchronized(watched) { meter = type }
         // コンストラクタ内では親階層が未確定なので、接続時にも再判定する。
         HookRegistry.constructors(type, object : HookCallback() {
             override fun afterHookedMethod(param: MethodHookParam) {
@@ -81,7 +83,9 @@ internal object BatteryIconOnly {
     }
 
     private fun watch(view: View) {
-        if (watched.put(view, Unit) == null) view.addOnAttachStateChangeListener(listener)
+        synchronized(watched) {
+            if (meter != null && watched.put(view, Unit) == null) view.addOnAttachStateChangeListener(listener)
+        }
     }
 
     private fun refresh(view: View) {
@@ -112,8 +116,10 @@ internal object BatteryIconOnly {
     fun statusSummary() = "statusBar=$bar, quickPanel=$panel"
     fun reset() {
         configure(false, false)
-        watched.keys.toList().forEach { it.removeOnAttachStateChangeListener(listener) }
-        watched.clear()
-        meter = null
+        synchronized(watched) {
+            meter = null
+            watched.keys.toList().forEach { it.removeOnAttachStateChangeListener(listener) }
+            watched.clear()
+        }
     }
 }

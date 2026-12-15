@@ -2,6 +2,7 @@ package net.ryuya_dev.arrowsbar
 
 import android.graphics.Paint
 import android.graphics.drawable.Drawable
+import android.os.Looper
 import android.view.View
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -51,6 +52,7 @@ internal object BatteryAdapter {
             .apply { check(returnType == Void.TYPE); isAccessible = true }
         HookRegistry.hook(update, object : HookCallback() {
             override fun beforeHookedMethod(param: MethodHookParam) {
+                if (Looper.myLooper() !== Looper.getMainLooper()) return
                 if (applying) return
                 val view = param.thisObject as? View ?: return
                 val original = IntArray(3) { param.args[it] as Int }

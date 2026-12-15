@@ -10,6 +10,7 @@ import net.ryuya_dev.arrowsbar.dex.DexSymbols
 import net.ryuya_dev.arrowsbar.dex.compatibleMethod
 import java.lang.reflect.Constructor
 import java.lang.reflect.Method
+import kotlin.math.abs
 
 /** ワーカー上でステータスバーの背景だけを取得する。 */
 class LayerCapture : AutoCloseable {
@@ -44,33 +45,39 @@ class LayerCapture : AutoCloseable {
     }
 
     @Throws(Exception::class)
-    fun capture(displayId: Int, crop: Rect, exclude: SurfaceControl?): Bitmap? {
+    fun capture(displayId: Int, crop: Rect, exclude: SurfaceControl?): Bitmap {
         return capture(displayId, crop, arrayOf<SurfaceControl?>(exclude))
     }
 
     @Throws(Exception::class)
-    fun capture(displayId: Int, crop: Rect, excludes: Array<SurfaceControl?>): Bitmap? {
-        check(!(excludes.size == 0 || excludes[0] == null || !excludes[0]!!.isValid())) {
+    fun capture(displayId: Int, crop: Rect, excludes: Array<SurfaceControl?>): Bitmap {
+        check(excludes.isNotEmpty()) {
             "Missing SystemUI exclusion surface"
         }
         for (surface in excludes) if (surface == null || !surface.isValid())
             throw LayerCapture.UnavailableException()
         if (mirror == null || display != displayId) {
             close()
-            mirror = SurfaceControl::class.java.getConstructor().newInstance()
-            val wm =
-                DexSymbols.findClass("android.view.WindowManagerGlobal")
-                    .compatibleMethod("getWindowManagerService")
-                    .invoke(null)
-            val ok: Boolean =
-                DexSymbols.findClass("android.view.IWindowManager")
-                    .compatibleMethod(
-                        "mirrorDisplay",
-                        Int::class.javaPrimitiveType,
-                        SurfaceControl::class.java,
-                    )
-                    .invoke(wm, displayId, mirror) as Boolean
-            check(ok) { "mirrorDisplay denied" }
+            val candidate = SurfaceControl::class.java.getConstructor().newInstance()
+            try {
+                val wm =
+                    DexSymbols.findClass("android.view.WindowManagerGlobal")
+                        .compatibleMethod("getWindowManagerService")
+                        .invoke(null)
+                val ok: Boolean =
+                    DexSymbols.findClass("android.view.IWindowManager")
+                        .compatibleMethod(
+                            "mirrorDisplay",
+                            Int::class.javaPrimitiveType,
+                            SurfaceControl::class.java,
+                        )
+                        .invoke(wm, displayId, candidate) as Boolean
+                check(ok) { "mirrorDisplay denied" }
+            } catch (error: Throwable) {
+                candidate.release()
+                throw error
+            }
+            mirror = candidate
             display = displayId
             // ミラー生成直後は合成結果に含まれない場合があるため、初回だけ待つ。
             SystemClock.sleep(50)
@@ -136,11 +143,7 @@ class LayerCapture : AutoCloseable {
                 val hw = asBitmap.invoke(shot) as? Bitmap
                 if (hw == null) throw LayerCapture.UnavailableException()
                 try {
-                    // 縮小後の寸法は小数点以下を切り捨てる。
-                    check(
-                        !(hw.getWidth() != (crop.width() * .5f).toInt() ||
-                            hw.getHeight() != (crop.height() * .5f).toInt()),
-                    ) {
+                    check(matchesScaledSize(hw.width, hw.height, crop.width(), crop.height())) {
                         "Crop was ignored"
                     }
                     val copy = hw.copy(Config.ARGB_8888, false)
@@ -154,6 +157,24 @@ class LayerCapture : AutoCloseable {
             }
         }
     }
+}
+
+/** 縮小時の端数処理による差だけを許容する。 */
+internal fun matchesScaledSize(
+    actualWidth: Int,
+    actualHeight: Int,
+    cropWidth: Int,
+    cropHeight: Int,
+    scale: Float = 0.5f,
+): Boolean =
+    actualWidth > 0 && actualHeight > 0 && cropWidth > 0 && cropHeight > 0 &&
+        abs(actualWidth - (cropWidth * scale).toInt()) <= 1 &&
+        abs(actualHeight - (cropHeight * scale).toInt()) <= 1
+
+/** 実際の縮小率で左上は切り捨て、右下は切り上げて端の画素も含める。 */
+internal fun scaledSampleEdge(offset: Int, cropSize: Int, actualSize: Int, roundUp: Boolean): Int {
+    val numerator = offset.toLong() * actualSize + if (roundUp) cropSize - 1 else 0
+    return (numerator / cropSize).coerceIn(0L, actualSize.toLong()).toInt()
 }
 
 /** 保護対象を除外できないビルダーでは取得自体を行わない。 */

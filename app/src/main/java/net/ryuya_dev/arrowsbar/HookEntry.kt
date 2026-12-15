@@ -7,6 +7,7 @@ import android.graphics.ColorFilter
 import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
+import android.view.Display
 import android.view.View
 import android.view.View.OnAttachStateChangeListener
 import android.view.ViewGroup
@@ -23,6 +24,8 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.lang.ref.WeakReference
 import java.lang.reflect.Modifier
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import net.ryuya_dev.arrowsbar.dex.ArrowsBarDexResolvers
 import net.ryuya_dev.arrowsbar.dex.DexFeatureCache
 import net.ryuya_dev.arrowsbar.dex.compatibleDeclaredMethod
@@ -56,16 +59,22 @@ class HookEntry : XposedModule() {
             main.post { initialize(current, loader) }
             return
         }
-        var bootstrap: HookCallback.Unhook? = null
-        bootstrap = Reflect.findAndHookMethod(Application::class.java, "attach", Context::class.java,
+        val handle = Reflect.findAndHookMethod(Application::class.java, "attach", Context::class.java,
             object : HookCallback() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val context = param.args.firstOrNull() as? Context ?: return
                     if (context.packageName != name || param.hasThrowable()) return
-                    bootstrap?.unhook()
+                    if (!bootstrapHandled.compareAndSet(false, true)) return
+                    clearBootstrap()
                     initialize(context, loader)
                 }
             })
+        if (!bootstrap.compareAndSet(null, handle)) {
+            optional { handle.unhook() }
+        } else if (bootstrapHandled.get()) {
+            // 登録が戻る前にコールバックが発火した場合も解除する。
+            clearBootstrap()
+        }
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean = MainThreadReload.run(main) {
@@ -100,9 +109,15 @@ class HookEntry : XposedModule() {
         private var host: Context? = null
         private lateinit var loader: ClassLoader
         private var guard: CrashGuard? = null
-        private var engine: Engine? = null
+        @Volatile private var engine: Engine? = null
         private var launcher: LauncherMotion? = null
         private var preparing = false
+        private val bootstrap = AtomicReference<HookCallback.Unhook?>()
+        private val bootstrapHandled = AtomicBoolean()
+
+        private fun clearBootstrap() {
+            bootstrap.getAndSet(null)?.let { optional(it::unhook) }
+        }
 
         private fun initialize(context: Context, classLoader: ClassLoader) {
             if (Looper.myLooper() !== main.looper) {
@@ -113,27 +128,29 @@ class HookEntry : XposedModule() {
             host = context
             loader = classLoader
             preparing = true
-            FirstUnlockGate().run(context) {
-                runCatching {
-                    val protection = CrashGuard.open(context, false)
-                    guard = protection
-                    if (!protection.allowsHooks()) {
-                        preparing = false
-                        return@runCatching
-                    }
-                    ArrowsBarDexResolvers.prepare(context) {
-                        preparing = false
-                        runCatching {
-                            Hooks.enableRetirement()
-                            if (context.packageName == LAUNCHER) {
-                                launcher = LauncherMotion(context, loader, protection)
-                            } else {
-                                installSystemUi()
-                            }
-                        }.onFailure(::stopHooks)
-                    }
-                }.onFailure(::stopHooks)
-            }
+            runCatching {
+                FirstUnlockGate().run(context) {
+                    runCatching prepare@{
+                        val protection = CrashGuard.open(context, false)
+                        guard = protection
+                        if (!protection.allowsHooks()) {
+                            preparing = false
+                            return@prepare
+                        }
+                        ArrowsBarDexResolvers.prepare(context) {
+                            preparing = false
+                            runCatching {
+                                Hooks.enableRetirement()
+                                if (context.packageName == LAUNCHER) {
+                                    launcher = LauncherMotion(context, loader, protection)
+                                } else {
+                                    installSystemUi()
+                                }
+                            }.onFailure(::stopHooks)
+                        }
+                    }.onFailure(::stopHooks)
+                }
+            }.onFailure(::stopHooks)
         }
 
         private fun optional(block: () -> Unit) {
@@ -177,6 +194,8 @@ class HookEntry : XposedModule() {
         }
 
         private fun teardown(reload: Boolean) {
+            bootstrapHandled.set(true)
+            clearBootstrap()
             preparing = false
             for ((view, watch) in clockWatches.entries.toList()) watch.detach(view)
             optional { launcher?.close() }
@@ -207,20 +226,18 @@ class HookEntry : XposedModule() {
                 ColorFilter::class.java,
                 object : HookCallback() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (HookEntry.engine != null)
-                            param.args[0] =
-                                HookEntry.engine!!.standardFilter(
-                                    param.thisObject as ImageView?,
-                                    param.args[0] as ColorFilter?,
-                                )
+                        val current = engine ?: return
+                        val view = param.thisObject as? ImageView ?: return
+                        param.args[0] = current.standardFilter(view, param.args[0] as? ColorFilter)
                     }
                 },
             )
             val tintChange: HookCallback =
                 object : HookCallback() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        if (HookEntry.engine != null)
-                            HookEntry.engine!!.standardDrawable(param.thisObject as ImageView)
+                        val current = engine ?: return
+                        val view = param.thisObject as? ImageView ?: return
+                        current.standardDrawable(view)
                     }
                 }
             HookRegistry.hook(
@@ -249,6 +266,8 @@ class HookEntry : XposedModule() {
         }
 
         private fun attachRoot(root: View): Boolean {
+            val display = root.display
+            if (display == null || display.displayId != Display.DEFAULT_DISPLAY) return false
             if (root.height <= 0 || root.height >= root.resources.displayMetrics.heightPixels / 4) {
                 return false
             }

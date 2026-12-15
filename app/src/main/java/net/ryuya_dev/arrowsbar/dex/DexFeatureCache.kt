@@ -22,7 +22,7 @@ import org.luckypray.dexkit.DexKitBridge
  * OS・SDK・ホスト APK・split APK・モジュールバージョンのいずれかが更新されると自動的に再解析される。
  */
 object DexFeatureCache {
-    private const val CACHE_SCHEMA_VERSION = 1
+    private const val CACHE_SCHEMA_VERSION = 2
     private const val MAX_CACHE_ENTRIES = 24
     private const val STATE_READY = "ready"
     private const val STATE_MISSING = "missing"

@@ -57,8 +57,8 @@ internal class LauncherOverview(loader: ClassLoader, private val owner: Launcher
             val container = (containers?.invoke(card) as? List<*>)?.singleOrNull()
             var image = boundPreview.get()
             if (container == null || boundContainer.get() !== container || image == null) {
-                val id = (ids.invoke(card) as IntArray).singleOrNull() ?: return false
-                image = (snapshots.invoke(card) as Array<*>).singleOrNull() as? View ?: return false
+                val id = (ids.invoke(card) as? IntArray)?.singleOrNull() ?: return false
+                image = (snapshots.invoke(card) as? Array<*>)?.singleOrNull() as? View ?: return false
                 boundId = id
                 boundContainer = WeakReference(container)
                 boundPreview = WeakReference(image)
@@ -75,7 +75,9 @@ internal class LauncherOverview(loader: ClassLoader, private val owner: Launcher
             image.transformMatrixToGlobal(matrix)
             bounds.set(0f, 0f, image.width.toFloat(), image.height.toFloat())
             matrix.mapRect(bounds)
-            val radius = matrix.mapRadius(corner.invoke(params.get(card)) as Float)
+            val drawParams = params.get(card) ?: return false
+            val rawRadius = corner.invoke(drawParams) as? Float ?: return false
+            val radius = matrix.mapRadius(rawRadius)
             owner.offer(boundId, false, bounds, alpha, radius, MotionSource.OVERVIEW)
             true
         } catch (error: Throwable) {

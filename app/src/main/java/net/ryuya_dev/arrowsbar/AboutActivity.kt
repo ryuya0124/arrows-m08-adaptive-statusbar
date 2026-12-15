@@ -37,7 +37,9 @@ class AboutActivity : Activity() {
             text = getString(R.string.version, BuildConfig.VERSION_NAME)
             setPadding(0, dp(4), 0, dp(18))
         }
-        ui.button(body, R.string.source) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(SOURCE_URL))) }
+        ui.button(body, R.string.source) {
+            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(SOURCE_URL))) }
+        }
         ui.button(body, R.string.project_license) {
             startActivity(Intent(this, LicensesActivity::class.java).putExtra("library", "project"))
         }

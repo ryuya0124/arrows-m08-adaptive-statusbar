@@ -2,6 +2,7 @@ package net.ryuya_dev.arrowsbar
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Context
 import android.content.SharedPreferences
 import android.content.SharedPreferences.OnSharedPreferenceChangeListener
 import android.database.Cursor
@@ -171,4 +172,11 @@ class ConfigProvider : ContentProvider() {
     companion object {
         @JvmField val URI: Uri? = Uri.parse("content://net.ryuya_dev.arrowsbar.config")
     }
+}
+
+/** モジュールの更新や停止で呼び出し側まで終了しないようにする。 */
+internal object ConfigProviderClient {
+    fun call(context: Context, method: String, arg: String? = null, extras: Bundle? = null): Bundle? =
+        context.contentResolver.acquireUnstableContentProviderClient(ConfigProvider.URI!!)
+            ?.use { it.call(method, arg, extras) }
 }

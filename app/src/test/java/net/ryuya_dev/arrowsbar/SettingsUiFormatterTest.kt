@@ -36,4 +36,14 @@ class SettingsUiFormatterTest {
         assertEquals(R.string.grouping_parts_note, SettingsUiFormatter.groupingNote(ColorGrouping.PARTS))
         assertEquals(R.string.color_grouping_note, SettingsUiFormatter.groupingNote(ColorGrouping.AUTO))
     }
+
+    @Test fun languageSelectionUsesTheLanguageOfRegionalTags() {
+        val tags = listOf("", "ja", "en")
+        assertEquals(0, resolveLanguageIndex("", tags))
+        assertEquals(1, resolveLanguageIndex("ja", tags))
+        assertEquals(1, resolveLanguageIndex("ja-JP", tags))
+        assertEquals(2, resolveLanguageIndex("en", tags))
+        assertEquals(2, resolveLanguageIndex("en-US", tags))
+        assertEquals(0, resolveLanguageIndex("fr-FR", tags))
+    }
 }
