@@ -16,6 +16,8 @@ import android.view.inspector.WindowInspector
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
+import dev.ryuya.xposedkit.AutoDeoptSession
+import dev.ryuya.xposedkit.FileDeoptCacheStore
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
@@ -40,6 +42,7 @@ class HookEntry : XposedModule() {
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         Hooks.attach(this)
+        moduleRef = this
         DexFeatureCache.configureModule(moduleApplicationInfo)
         processName = param.processName
     }
@@ -115,8 +118,11 @@ class HookEntry : XposedModule() {
         private const val LAUNCHER = "com.fujitsu.mobile_phone.fjhome"
         private val main = Handler(Looper.getMainLooper())
         private val clockWatches = WeakHashMap<View, ClockWatch>()
+        @Volatile private var moduleRef: HookEntry? = null
         private var host: Context? = null
         private lateinit var loader: ClassLoader
+        private var lifecycleDeopt: AutoDeoptSession? = null
+        private var colorDeopt: AutoDeoptSession? = null
         private var guard: CrashGuard? = null
         private var openingGuard = false
         @Volatile private var engine: Engine? = null
@@ -127,6 +133,25 @@ class HookEntry : XposedModule() {
         @Volatile private var generation = 0L
         private val bootstrap = AtomicReference<HookCallback.Unhook?>()
         private val bootstrapHandled = AtomicBoolean()
+
+        internal fun createDeoptSession(context: Context, feature: String): AutoDeoptSession? {
+            val module = moduleRef ?: return null
+            val store = FileDeoptCacheStore(
+                context.createDeviceProtectedStorageContext().codeCacheDir,
+                "arrowsbar_deopt_cache.properties",
+            )
+            return AutoDeoptSession(
+                module = module,
+                loader = loader,
+                moduleInfo = runCatching { module.moduleApplicationInfo }.getOrNull(),
+                moduleVersion = BuildConfig.VERSION_CODE,
+                feature = feature,
+                logTag = "ArrowsModule",
+                cacheStore = store,
+                onDiagnostic = { _, msg -> Hooks.log("ArrowsBar: deopt $msg") },
+                onError = { msg, err -> Hooks.log("ArrowsBar: deopt $msg: $err") },
+            )
+        }
 
         private fun clearBootstrap() {
             bootstrap.getAndSet(null)?.let { optional(it::unhook) }
@@ -203,6 +228,14 @@ class HookEntry : XposedModule() {
         }
 
         private fun installSystemUi() {
+            lifecycleDeopt?.retire()
+            val session = host?.let { createDeoptSession(it, "arrowsbar_sysui_lifecycle") }
+            lifecycleDeopt = session
+            Hooks.withDeoptSession(session) { installLifecycleHooks() }
+            host?.let { session?.scheduleCallGraph(it) }
+        }
+
+        private fun installLifecycleHooks() {
             optional { BatteryIconOnly.install(loader) }
             val owners = mutableListOf<Class<*>>()
             for ((name, base) in listOf(ArrowsBarDexResolvers.CLOCK to TextView::class.java,
@@ -240,6 +273,8 @@ class HookEntry : XposedModule() {
 
         private fun teardown() {
             generation++
+            lifecycleDeopt?.retire()
+            lifecycleDeopt = null
             bootstrapHandled.set(true)
             clearBootstrap()
             waitingForUnlock = false
@@ -267,6 +302,16 @@ class HookEntry : XposedModule() {
         fun enableColors() {
             if (HookRegistry.colorCount() != 0) return
             guard?.arm()
+            colorDeopt?.retire()
+            val session = host?.let { createDeoptSession(it, "arrowsbar_sysui_colors") }
+            colorDeopt = session
+            Hooks.withDeoptSession(session) { installColorHooks() }
+            host?.let { session?.scheduleCallGraph(it) }
+            NotificationIconRepair.refreshVisible()
+            Hooks.log("ArrowsBar: color hooks enabled count=" + HookRegistry.colorCount())
+        }
+
+        private fun installColorHooks() {
             optional { if (ModernTintAdapter.hasBindingContract(loader)) ModernTintAdapter.install(loader) }
             optional { NotificationIconTintAdapter.install(loader) }
             optional { NotificationIconRepair.install(loader) }
@@ -303,11 +348,11 @@ class HookEntry : XposedModule() {
                 Drawable::class.java,
                 tintChange,
             )
-            NotificationIconRepair.refreshVisible()
-            Hooks.log("ArrowsBar: color hooks enabled count=" + HookRegistry.colorCount())
         }
 
         fun disableColors() {
+            colorDeopt?.retire()
+            colorDeopt = null
             HookRegistry.clearColors()
             optional { NotificationIconRepair.reset() }
             optional { NotificationIconTintAdapter.reset() }

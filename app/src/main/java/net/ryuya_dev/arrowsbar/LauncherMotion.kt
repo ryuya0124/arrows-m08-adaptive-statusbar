@@ -20,6 +20,7 @@ import android.os.Looper
 import android.os.Parcel
 import android.os.SystemClock
 import android.view.SurfaceControl
+import dev.ryuya.xposedkit.AutoDeoptSession
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.WeakHashMap
@@ -52,6 +53,7 @@ internal class LauncherMotion(
     private val main = Handler(Looper.getMainLooper())
     private val worker = BackgroundExecutors.serial("ArrowsBarMotionConfig")
     private val handles = mutableListOf<HookCallback.Unhook>()
+    private var deopt: AutoDeoptSession? = null
     @Volatile private var endpoint: IBinder? = null
     @Volatile private var revision = 0
     private val refreshRequest = LatestRequest()
@@ -142,16 +144,21 @@ internal class LauncherMotion(
                         endpoint = binder
                         runCatching {
                             guard.arm()
-                            optional(::installSimulator)
-                            optional(::installTransactions)
-                            optional { surfaces.install(targetType, handles) }
-                            optional {
-                                val cards = LauncherOverview(loader, this)
-                                handles += cards.install()
-                                overview = cards
+                            val session = HookEntry.createDeoptSession(context, "arrowsbar_fjhome")
+                            deopt = session
+                            Hooks.withDeoptSession(session) {
+                                optional(::installSimulator)
+                                optional(::installTransactions)
+                                optional { surfaces.install(targetType, handles) }
+                                optional {
+                                    val cards = LauncherOverview(loader, this)
+                                    handles += cards.install()
+                                    overview = cards
+                                }
+                                check(handles.isNotEmpty()) { "No FjHome motion path" }
+                                optional(::installGesture)
                             }
-                            check(handles.isNotEmpty()) { "No FjHome motion path" }
-                            optional(::installGesture)
+                            session?.scheduleCallGraph(context)
                         }.onFailure(::fail)
                     }
                 }
@@ -480,6 +487,8 @@ internal class LauncherMotion(
     }
 
     private fun disable() {
+        deopt?.retire()
+        deopt = null
         finish(reconnect = false)
         endpoint = null
         handles.forEach { runCatching(it::unhook).onFailure(Hooks::log) }

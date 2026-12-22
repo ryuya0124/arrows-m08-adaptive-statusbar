@@ -1,6 +1,8 @@
 package net.ryuya_dev.arrowsbar
 
 import android.app.ApplicationExitInfo
+import dev.ryuya.xposedkit.CrashGuardPolicy
+import dev.ryuya.xposedkit.CrashGuardState
 import java.util.LinkedHashMap
 import java.util.Properties
 import java.util.StringJoiner
@@ -36,6 +38,13 @@ class CrashLoopState {
     @JvmField var moduleVersion: Int = 0
     @JvmField var hostVersion: Long = 0L
 
+    private fun policyState() = CrashGuardState(
+        moduleVersion = moduleVersion,
+        scopeSignature = "$hostVersion|$resetToken",
+        strikes = crashes.size,
+        disabled = blocked,
+    )
+
     fun observe(
         now: Long,
         currentBoot: Int,
@@ -46,25 +55,29 @@ class CrashLoopState {
         continuingPid: Int? = null,
     ) {
         // ホットリロードで生存中と分かっているプロセスの古い終了記録は数えない。
-        if (continuingPid != null) disarm(continuingPid)
-        val versionChanged =
-            (currentModuleVersion > 0 && moduleVersion != currentModuleVersion) ||
-                (hostVersion > 0L && currentHostVersion > 0L && hostVersion != currentHostVersion)
-        if (versionChanged) {
+        continuingPid?.let(::disarm)
+        val effectiveModule = if (currentModuleVersion > 0) currentModuleVersion else moduleVersion
+        val effectiveHost = if (hostVersion > 0L && currentHostVersion > 0L) currentHostVersion else hostVersion
+        val effectiveReset = if (requestedReset.isNotEmpty()) requestedReset else resetToken
+        val current = policyState()
+        val (_, next) = CrashGuardPolicy.evaluateBegin(
+            current = current,
+            moduleVersion = effectiveModule,
+            scopeSignature = "$effectiveHost|$effectiveReset",
+            nowMs = now,
+            maxStrikes = LIMIT,
+            strikeWindowMs = WINDOW_MS,
+        )
+        // 起動自体は失敗に数えず、ポリシーが判定したバージョンや対象範囲の変更だけを反映する。
+        if (next.moduleVersion != current.moduleVersion || next.scopeSignature != current.scopeSignature) {
             blocked = false
             cause = ""
             launches.clear()
             crashes.clear()
+            resetToken = effectiveReset
         }
         if (currentModuleVersion > 0) moduleVersion = currentModuleVersion
         if (currentHostVersion > 0L) hostVersion = currentHostVersion
-        if (!requestedReset.isEmpty() && requestedReset != resetToken) {
-            blocked = false
-            cause = ""
-            launches.clear()
-            crashes.clear()
-            resetToken = requestedReset
-        }
         if (boot != currentBoot || now < lastObserved) {
             launches.clear()
             crashes.clear()
@@ -88,7 +101,7 @@ class CrashLoopState {
             )
                 crashes.add(exit!!.time)
         }
-        if (!blocked && crashes.size >= CrashLoopState.LIMIT) stop("crash_loop", now)
+        if (!blocked && crashes.size >= LIMIT) stop("crash_loop", now)
         // 終了履歴の反映は遅れるため、記録がないだけでは異常終了とみなさない。
     }
 
@@ -97,17 +110,27 @@ class CrashLoopState {
      * 一過性の失敗 1 回では永久停止せず、窓内で LIMIT (3 回) に達した場合のみ保護を発動する。
      */
     fun recordInitializationFailure(now: Long, reason: String = "hook_initialization"): Boolean {
-        if (now < lastObserved) {
-            crashes.clear()
-        }
-        lastObserved = now
-        crashes.removeIf { t: Long? -> t!! > now || now - t > CrashLoopState.WINDOW_MS }
+        if (now < lastObserved) crashes.clear()
+        crashes.removeIf { t -> t!! > now || now - t > WINDOW_MS }
+        val current = policyState().copy(
+            lastAttemptAtMs = crashes.lastOrNull() ?: 0L,
+            windowStartAtMs = crashes.firstOrNull() ?: 0L,
+        )
+        val (allowed, next) = CrashGuardPolicy.evaluateBegin(
+            current = current,
+            moduleVersion = moduleVersion,
+            scopeSignature = current.scopeSignature,
+            nowMs = now,
+            maxStrikes = LIMIT,
+            strikeWindowMs = WINDOW_MS,
+        )
         // 同一ミリ秒に連続発生した場合でも未来時刻にせず確実に 1 回ずつ計上する。
         var stamp = now
         while (crashes.contains(stamp)) stamp--
         crashes.add(stamp)
         while (crashes.size > 32) crashes.pollFirst()
-        if (!blocked && crashes.size >= CrashLoopState.LIMIT) {
+        lastObserved = now
+        if (!blocked && (!allowed || next.disabled)) {
             stop(reason, now)
             return true
         }
@@ -153,7 +176,7 @@ class CrashLoopState {
     }
 
     companion object {
-        const val LIMIT: Int = 3
+        const val LIMIT: Int = CrashGuardPolicy.DEFAULT_MAX_STRIKES
         const val WINDOW_MS: Long = 120000
 
         /** `ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE` の定数値。 */

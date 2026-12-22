@@ -7,6 +7,7 @@
 -keep,allowoptimization class io.github.libxposed.service.** implements android.os.Parcelable { *; }
 -keepclasseswithmembers,includedescriptorclasses class org.luckypray.dexkit.** { native <methods>; }
 -dontwarn io.github.libxposed.api.**
+-dontwarn org.luckypray.dexkit.**
 -assumenosideeffects class android.util.Log {
     public static int v(...);
     public static int d(...);
