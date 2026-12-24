@@ -7,6 +7,7 @@ import android.view.View
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import dev.ryuya.xposedkit.snapshotKeys
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.WeakHashMap
@@ -111,7 +112,7 @@ internal object BatteryAdapter {
 
     fun reset() {
         try {
-            applied.keys.toList().forEach { runCatching { restore(it) }.onFailure(Hooks::log) }
+            applied.snapshotKeys().forEach { runCatching { restore(it) }.onFailure(Hooks::log) }
         } finally {
             applied.clear()
             standard.clear()

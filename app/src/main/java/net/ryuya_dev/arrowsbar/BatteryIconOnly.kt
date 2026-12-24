@@ -5,6 +5,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inspector.WindowInspector
 import android.widget.LinearLayout
+import dev.ryuya.xposedkit.snapshotKeys
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import net.ryuya_dev.arrowsbar.BatteryIconOnlyPolicy.Surface
@@ -124,7 +125,7 @@ internal object BatteryIconOnly {
         configure(false, false)
         synchronized(watched) {
             contract = null
-            watched.keys.toList().forEach { view ->
+            watched.snapshotKeys().forEach { view ->
                 runCatching { view.removeOnAttachStateChangeListener(listener) }.onFailure(Hooks::log)
             }
             watched.clear()

@@ -3,6 +3,7 @@ package net.ryuya_dev.arrowsbar
 import android.os.Looper
 import android.view.View
 import android.widget.ImageView
+import dev.ryuya.xposedkit.snapshotKeys
 import net.ryuya_dev.arrowsbar.dex.compatibleDeclaredField
 import net.ryuya_dev.arrowsbar.dex.compatibleDeclaredMethod
 import net.ryuya_dev.arrowsbar.hook.HookCallback
@@ -83,7 +84,7 @@ internal object NotificationIconTintAdapter {
 
     fun reset() {
         try {
-            colors.keys.toList().forEach { view -> runCatching { restore(view) }.onFailure(Hooks::log) }
+            colors.snapshotKeys().forEach { view -> runCatching { restore(view) }.onFailure(Hooks::log) }
         } finally {
             type = null
             colors.clear()

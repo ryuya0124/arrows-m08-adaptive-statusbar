@@ -2,6 +2,7 @@ package net.ryuya_dev.arrowsbar
 
 import android.os.Looper
 import android.view.View
+import dev.ryuya.xposedkit.snapshotKeys
 import net.ryuya_dev.arrowsbar.dex.compatibleDeclaredField
 import net.ryuya_dev.arrowsbar.dex.compatibleDeclaredMethod
 import net.ryuya_dev.arrowsbar.hook.HookCallback
@@ -114,7 +115,7 @@ object ModernTintAdapter {
 
     @JvmStatic
     fun reset() {
-        applied.keys.toList().forEach { view -> runCatching { restore(view) }.onFailure(Hooks::log) }
+        applied.snapshotKeys().forEach { view -> runCatching { restore(view) }.onFailure(Hooks::log) }
         standard.clear()
         applied.clear()
         type = null

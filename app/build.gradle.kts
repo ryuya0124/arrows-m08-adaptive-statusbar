@@ -23,8 +23,8 @@ android {
         applicationId = "net.ryuya_dev.arrowsbar"
         minSdk = 35
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.0.2"
+        versionCode = 7
+        versionName = "1.0.3"
 
         ndk {
             // M08 (MT6897) は 64bit arm64-v8a 専用のため不要 ABI を除外して APK を軽量化
@@ -107,5 +107,5 @@ dependencies {
     compileOnly("io.github.libxposed:api:102.0.0")
     implementation("io.github.libxposed:service:102.0.0")
     implementation("org.luckypray:dexkit:2.3.0")
-    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.0")
+    implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.1")
 }

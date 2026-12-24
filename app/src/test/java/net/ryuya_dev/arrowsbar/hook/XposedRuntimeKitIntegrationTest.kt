@@ -2,6 +2,8 @@ package net.ryuya_dev.arrowsbar.hook
 
 import dev.ryuya.xposedkit.CancelHandle
 import dev.ryuya.xposedkit.PendingOldHooks
+import dev.ryuya.xposedkit.snapshotKeys
+import dev.ryuya.xposedkit.snapshotPairs
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedInterface.Chain
 import io.github.libxposed.api.XposedInterface.HookBuilder
@@ -10,6 +12,7 @@ import io.github.libxposed.api.XposedInterface.Hooker
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Proxy
+import java.util.WeakHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import net.ryuya_dev.arrowsbar.HealthSample
@@ -85,6 +88,39 @@ class XposedRuntimeKitIntegrationTest {
     fun reset() {
         HookRegistry.clear()
         Hooks.attach(RegistrationTest.Framework().api(102))
+    }
+
+    @Test
+    fun snapshotKeysVisitsEveryKeyOnceWhileRemovingEntries() {
+        // GC のタイミングに左右されないよう、検証が終わるまでキーを強参照で保持する。
+        val expected = setOf(Any(), Any(), Any())
+        val map = WeakHashMap<Any, Unit>()
+        for (key in expected) map[key] = Unit
+
+        val visited = mutableSetOf<Any>()
+        for (key in map.snapshotKeys()) {
+            assertEquals(Unit, map.remove(key))
+            visited.add(key)
+        }
+        assertEquals(expected, visited)
+        assertTrue(map.isEmpty())
+    }
+
+    @Test
+    fun snapshotPairsPreservesOriginalValuesWhileRemovingEntries() {
+        val expected = mapOf(Any() to 1, Any() to 2, Any() to 3)
+        val map = WeakHashMap(expected)
+        val snapshot = map.snapshotPairs()
+        // 元の値を上書きしても、スナップショットには取得時の値が残る。
+        for (key in expected.keys) map[key] = 0
+
+        val visited = mutableMapOf<Any, Int>()
+        for ((key, value) in snapshot) {
+            assertEquals(0, map.remove(key))
+            visited[key] = value
+        }
+        assertEquals(expected, visited)
+        assertTrue(map.isEmpty())
     }
 
     @Test

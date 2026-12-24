@@ -10,6 +10,7 @@ import android.os.Parcel
 import android.os.SystemClock
 import android.view.SurfaceControl
 import dev.ryuya.xposedkit.HookTransaction
+import dev.ryuya.xposedkit.snapshotPairs
 import io.github.libxposed.api.XposedInterface
 import java.util.WeakHashMap
 import net.ryuya_dev.arrowsbar.hook.HookCallback
@@ -237,7 +238,7 @@ internal class LauncherSurfaces(
         batch.targets.clear()
         // 前面だけを隠した場合は、直前まで描画されていた背面へ引き継ぐ。
         if (front == null && hidden) {
-            for ((leash, other) in trackedTargets) {
+            for ((leash, other) in trackedTargets.snapshotPairs()) {
                 val state = other.state
                 if (leash.isValid && now - other.lastDraw in 0..120 && state.positioned &&
                     !state.crop.isEmpty && MotionProgress.inFront(state.visible, state.alpha, state.layer,

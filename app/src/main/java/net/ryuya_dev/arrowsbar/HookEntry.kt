@@ -22,6 +22,7 @@ import dev.ryuya.xposedkit.FileDeoptCacheStore
 import dev.ryuya.xposedkit.PendingOldHooks
 import dev.ryuya.xposedkit.ProcessGuards
 import dev.ryuya.xposedkit.UnlockGate
+import dev.ryuya.xposedkit.snapshotPairs
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
@@ -348,7 +349,7 @@ class HookEntry : XposedModule() {
             lifecycleDeopt = null
             bootstrapHandled.set(true)
             clearBootstrap()
-            for ((view, watch) in clockWatches.toMap()) optional { watch.detach(view) }
+            for ((view, watch) in clockWatches.snapshotPairs()) optional { watch.detach(view) }
             clockWatches.clear()
             optional { launcher?.close() }
             launcher = null
