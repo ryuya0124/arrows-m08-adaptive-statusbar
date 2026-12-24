@@ -550,7 +550,7 @@ class Engine(root: View) {
                 "; fade callbacks: " +
                 (if (fadeScheduled) 1 else 0) +
                 "; fade targets: " +
-                fadeTargets!!.size +
+                fadeTargets.orEmpty().size +
                 "; applied views: " +
                 (originals.size +
                     texts!!.size +
@@ -723,25 +723,23 @@ class Engine(root: View) {
                     val details = if (debug) StringBuilder() else null
                     val nextPrevious = HashMap<String?, Int?>()
                     for (i in activeTargets.indices) {
-                        val t = activeTargets.get(i)
-                        val planned = plan.colors[t!!.key]
+                        val t = activeTargets[i] ?: continue
+                        val planned = plan.colors[t.key]
                         val values = if (planned == null || debug) {
                             samples(framePixels, frameWidth, frameHeight, t.area, crop, i)
                         } else null
                         var color = planned ?: Contrast.choose(
-                            values!!, previous.getOrDefault(t.key, 0)!!, algorithm, hysteresis,
+                            requireNotNull(values), previous[t.key] ?: 0, algorithm, hysteresis,
                         )
                         if (fixed && t.start >= 0 && t.dateAndTime)
                             color = if (t.start % 2 == 0) Color.WHITE else Color.BLACK
-                        nextPrevious.put(t!!.key, color)
+                        nextPrevious[t.key] = color
                         colors[i] = color
-                        if (debug) {
-                            var avg: Double = 0.0
-                            for (value in values!!) avg += value
-                            details!!
-                                .append(t!!.key)
+                        if (details != null && values != null && values.isNotEmpty()) {
+                            details
+                                .append(t.key)
                                 .append(" L=")
-                                .append(String.format(Locale.US, "%.3f", avg / values!!.size))
+                                .append(String.format(Locale.US, "%.3f", values.average()))
                                 .append(if (color == Color.BLACK) " black" else " white")
                                 .append('\n')
                         }
@@ -1124,25 +1122,22 @@ class Engine(root: View) {
         val now = SystemClock.uptimeMillis()
         val live = HashSet<String?>()
         for (i in targets.indices) {
-            val target = targets.get(i)
-            if (target?.autoPart != null && !fades.containsKey(target.key)) {
+            val target = targets[i] ?: continue
+            if (target.autoPart != null && !fades.containsKey(target.key)) {
                 val old =
-                    fadeTargets!!.filterNotNull().firstOrNull {
+                    fadeTargets.orEmpty().filterNotNull().firstOrNull {
                         it.view === target.view && it.start < target.end && it.end > target.start
                     }
                 val seed = old?.let { fades[it.key]?.color(now) }
                 if (seed != null) fades[target.key] = ColorFade(seed)
             }
-            retarget(target!!.key, colors[i], now, live)
+            retarget(target.key, colors[i], now, live)
         }
         fades.keys.retainAll(live)
         fadeTargets = targets
         fadeCrop.set(crop!!)
         fadeEpoch = generation
         fadeRotation = rotation
-        if (fadeColors.size != targets.size) {
-            fadeColors = IntArray(targets.size)
-        }
         choreographer!!.removeFrameCallback(fadeFrame)
         fadeScheduled = false
         renderFade()
@@ -1156,7 +1151,8 @@ class Engine(root: View) {
     }
 
     private fun renderFade() {
-        if (fadeTargets!!.isEmpty()) return
+        val targets = fadeTargets ?: return
+        if (targets.isEmpty()) return
         val display = root.display
         if (
             closed ||
@@ -1183,14 +1179,15 @@ class Engine(root: View) {
             val now = SystemClock.uptimeMillis()
             val animate = ValueAnimator.areAnimatorsEnabled()
             var running: Boolean = false
-            for (i in fadeTargets!!.indices) {
-                val target = fadeTargets!!.get(i)
-                val body = fades.get(target!!.key)
-                if (!animate) body!!.finish()
-                fadeColors[i] = body!!.color(now)
-                running = running or body!!.running(now)
+            if (fadeColors.size < targets.size) fadeColors = IntArray(targets.size)
+            for (i in targets.indices) {
+                val target = targets[i]
+                val body = fades[target?.key] ?: continue
+                if (!animate) body.finish()
+                fadeColors[i] = body.color(now)
+                running = running or body.running(now)
             }
-            apply(fadeTargets!!, fadeColors)
+            apply(targets, fadeColors)
             if (running && !fadeScheduled) {
                 fadeScheduled = true
                 choreographer!!.postFrameCallback(fadeFrame)
@@ -1209,59 +1206,45 @@ class Engine(root: View) {
         val textPalette = HashSet<Int?>()
         applying = true
         try {
-            val spans = IdentityHashMap<TextView?, SpannableString?>()
+            val spans = IdentityHashMap<TextView, SpannableString>()
             val live =
                 Collections.newSetFromMap<ImageView?>(IdentityHashMap<ImageView?, Boolean?>())
             val liveModern = Collections.newSetFromMap<View?>(IdentityHashMap<View?, Boolean?>())
             val liveBattery =
                 Collections.newSetFromMap<View?>(IdentityHashMap<View?, Boolean?>())
             for (i in targets.indices) {
-                val t = targets.get(i)
-                if (!t!!.view!!.isAttachedToWindow()) continue
-                if (BatteryAdapter.supports(t.view)) {
-                    liveBattery.add(t.view)
-                    batteries!!.add(t.view)
-                    BatteryAdapter.apply(t.view, colors[i])
-                } else if (ModernTintAdapter.supports(t!!.view)) {
-                    liveModern.add(t!!.view)
-                    modern!!.add(t!!.view)
-                    ModernTintAdapter.apply(t!!.view, colors[i])
-                } else if (t!!.view is TextView) {
-                    val text = t!!.view as TextView
-                    if (text.getText().toString() != t!!.text) continue
-                    colorSpans++
-                    textPalette.add(colors[i])
-                    val s =
-                        spans.computeIfAbsent(text) { v: TextView? ->
-                            val a = SpannableString(v!!.getText())
-                            for (span in
-                                a.getSpans<Engine.BarSpan?>(
-                                    0,
-                                    a.length,
-                                    Engine.BarSpan::class.java,
-                                )) a.removeSpan(span)
-                            a
-                        }
-                    s!!.setSpan(
-                        Engine.BarSpan(colors[i]),
-                        t!!.start,
-                        t!!.end,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                    )
-                } else
-                    run {
-                        val image = t!!.view as? ImageView
-                        if (image != null) {
-                            live.add(image)
-                            if (!originals.containsKey(image))
-                                originals.put(image, image.getColorFilter())
-                            if (appliedColors.get(image) != colors[i]) {
-                                image.setColorFilter(colors[i], Mode.SRC_IN)
-                                appliedColors.put(image, colors[i])
-                            }
-                            NotificationIconTintAdapter.apply(image, colors[i])
-                        }
+                val t = targets[i] ?: continue
+                val view = t.view ?: continue
+                if (!view.isAttachedToWindow || fades[t.key] == null) continue
+                if (BatteryAdapter.supports(view)) {
+                    liveBattery.add(view)
+                    batteries!!.add(view)
+                    BatteryAdapter.apply(view, colors[i])
+                } else if (ModernTintAdapter.supports(view)) {
+                    liveModern.add(view)
+                    modern!!.add(view)
+                    ModernTintAdapter.apply(view, colors[i])
+                } else if (view is TextView) {
+                    if (view.text.toString() != t.text) continue
+                    val s = spans.getOrPut(view) {
+                        val copy = SpannableString(view.text)
+                        for (span in copy.getSpans(0, copy.length, BarSpan::class.java)) copy.removeSpan(span)
+                        copy
                     }
+                    if (t.start >= 0 && t.end <= s.length && t.start < t.end) {
+                        s.setSpan(BarSpan(colors[i]), t.start, t.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        colorSpans++
+                        textPalette.add(colors[i])
+                    }
+                } else if (view is ImageView) {
+                    live.add(view)
+                    if (!originals.containsKey(view)) originals[view] = view.colorFilter
+                    if (appliedColors[view] != colors[i]) {
+                        view.setColorFilter(colors[i], Mode.SRC_IN)
+                        appliedColors[view] = colors[i]
+                    }
+                    NotificationIconTintAdapter.apply(view, colors[i])
+                }
             }
             run {
                 val it = modern!!.iterator()
@@ -1284,7 +1267,7 @@ class Engine(root: View) {
             for (e in spans.entries) {
                 val view = e.key
                 val s = e.value
-                if (!Engine.sameSpans(view!!.getText(), s!!)) view!!.setText(s)
+                if (!Engine.sameSpans(view.text, s)) view.setText(s)
                 texts!!.add(view)
             }
             val images = originals.keys.iterator()
@@ -1423,9 +1406,9 @@ class Engine(root: View) {
         // 実行中の取得が終わるまでは同じワーカーに解放を任せ、未開始の処理は破棄する。
         worker.queue.clear()
         try {
-            if (busy || worker.activeCount != 0) {
+            try {
                 worker.execute { runCatching { releaseCapture() }.onFailure(Hooks::log) }
-            } else {
+            } catch (_: RejectedExecutionException) {
                 runCatching { releaseCapture() }.onFailure(Hooks::log)
             }
             if (!RuntimeHealthGuard.bypassed) {
@@ -1516,9 +1499,11 @@ class Engine(root: View) {
 
         @JvmStatic
         private fun clear(text: TextView) {
-            val s = SpannableString(text.getText())
-            for (span in s.getSpans<Engine.BarSpan?>(0, s.length, Engine.BarSpan::class.java)) s
-                .removeSpan(span)
+            val current = text.text as? Spanned ?: return
+            val spans = current.getSpans(0, current.length, BarSpan::class.java)
+            if (spans.isEmpty()) return
+            val s = SpannableString(current)
+            for (span in spans) s.removeSpan(span)
             text.setText(s)
         }
     }

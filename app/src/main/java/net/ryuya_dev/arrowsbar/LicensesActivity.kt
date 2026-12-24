@@ -95,11 +95,20 @@ class LicensesActivity : Activity() {
         detail?.save(outState)
     }
 
-    private fun showCatalog() {
+    override fun onDestroy() {
+        unregisterDetailBack()
+        super.onDestroy()
+    }
+
+    private fun unregisterDetailBack() {
         if (detailBackRegistered) {
             onBackInvokedDispatcher.unregisterOnBackInvokedCallback(detailBack)
             detailBackRegistered = false
         }
+    }
+
+    private fun showCatalog() {
+        unregisterDetailBack()
         selected = null
         detail = null
         root.removeViews(1, root.childCount - 1)
@@ -250,6 +259,7 @@ class LicensesActivity : Activity() {
     }
 
     private fun showDetail(item: LicenseEntry, state: Bundle?) {
+        toolbar.menu.clear()
         rememberPosition()
         catalog = null
         selected = item

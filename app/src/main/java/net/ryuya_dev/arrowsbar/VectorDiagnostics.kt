@@ -107,6 +107,9 @@ internal object VectorDiagnostics {
                 }
                 RootResult.parse(process.exitValue(), output.readText())
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            RootResult(RootAccess.UNKNOWN)
         } catch (_: Exception) {
             RootResult(RootAccess.UNKNOWN)
         } finally {

@@ -59,7 +59,7 @@ internal object NotificationIconRepair {
 
     private val cache = LruCache<Key, Decision>(48)
     private val repaired = Collections.synchronizedMap(WeakHashMap<ImageView, Unit>())
-    private var contract: Contract? = null
+    @Volatile private var contract: Contract? = null
     @Volatile private var mode = NotificationIconStyle.LETTERS
 
     private fun resolve(loader: ClassLoader?): Contract {
@@ -95,6 +95,7 @@ internal object NotificationIconRepair {
             val fields = resolve(loader)
             HookRegistry.hook(fields.drawable, object : HookCallback() {
                 override fun afterHookedMethod(param: MethodHookParam) {
+                    if (param.hasThrowable()) return
                     val view = param.thisObject as? ImageView ?: return
                     val result = param.getResult() as? Drawable ?: return
                     val icon = param.args.lastOrNull() ?: return
@@ -197,7 +198,7 @@ internal object NotificationIconRepair {
                     if (launcherIcon(view, icon, fields) != null) fields.refresh.invoke(view, false)
                 }
             } else if (view is ViewGroup) {
-                for (index in 0 until view.childCount) visit(view.getChildAt(index))
+                for (index in 0 until view.childCount) view.getChildAt(index)?.let(::visit)
             }
         }
         runCatching { WindowInspector.getGlobalWindowViews().forEach(::visit) }.onFailure(Hooks::log)

@@ -21,6 +21,7 @@ import android.os.Parcel
 import android.os.SystemClock
 import android.view.SurfaceControl
 import dev.ryuya.xposedkit.AutoDeoptSession
+import dev.ryuya.xposedkit.HookTransaction
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.WeakHashMap
@@ -31,6 +32,7 @@ import net.ryuya_dev.arrowsbar.hook.HookCallback
 import net.ryuya_dev.arrowsbar.hook.HookCallback.MethodHookParam
 import net.ryuya_dev.arrowsbar.hook.Hooks
 import net.ryuya_dev.arrowsbar.hook.Reflect
+import net.ryuya_dev.arrowsbar.hook.hook
 
 /** 同一描画内ではホームの確定した座標を直接のサーフェス操作より優先する。 */
 internal enum class MotionSource { SURFACE, SIMULATOR, OVERVIEW, APPLIER }
@@ -149,10 +151,10 @@ internal class LauncherMotion(
                             Hooks.withDeoptSession(session) {
                                 optional(::installSimulator)
                                 optional(::installTransactions)
-                                optional { surfaces.install(targetType, handles) }
-                                optional {
+                                optional { surfaces.install(targetType, it) }
+                                optional { tx ->
                                     val cards = LauncherOverview(loader, this)
-                                    handles += cards.install()
+                                    tx.addHook(cards.install().rawHandle)
                                     overview = cards
                                 }
                                 check(handles.isNotEmpty()) { "No FjHome motion path" }
@@ -163,7 +165,7 @@ internal class LauncherMotion(
                     }
                 }
                 if (retired) return@post
-                if (binder == null) guard.disarm()
+                if (binder == null && !RuntimeHealthGuard.bypassed) guard.disarm()
                 if (wanted && binder == null) main.postDelayed(retry, backoff.next())
                 else backoff.reset()
             }
@@ -171,17 +173,13 @@ internal class LauncherMotion(
         if (!submitted) refreshRequest.started()
     }
 
-    private fun optional(install: () -> Unit) {
-        val start = handles.size
-        runCatching(install).onFailure {
-            while (handles.size > start) handles.removeAt(handles.lastIndex).unhook()
-            Hooks.log(it)
-        }
+    private fun optional(install: (HookTransaction) -> Unit) {
+        runCatching { HookRegistry.registerTransaction(handles, install) }.onFailure(Hooks::log)
     }
 
-    private fun observe(method: Method, action: (MethodHookParam) -> Unit) {
+    private fun HookTransaction.observe(method: Method, action: (MethodHookParam) -> Unit) {
         check(!Modifier.isStatic(method.modifiers))
-        handles += Hooks.hook(method, object : HookCallback() {
+        hook(method, object : HookCallback() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 if (param.hasThrowable() || Looper.myLooper() !== main.looper || retired || endpoint == null) return
                 runCatching { action(param) }.onFailure(::fail)
@@ -218,10 +216,10 @@ internal class LauncherMotion(
     }
 
     /** 割り込みで入力が消費される前に接触の有無だけを記録する。 */
-    private fun installGesture() {
+    private fun installGesture(registration: HookTransaction) {
         val service = type("com.android.quickstep.TouchInteractionService")
         val input = service.getDeclaredMethod("onInputEvent", InputEvent::class.java)
-        handles += Hooks.hook(input, object : HookCallback() {
+        registration.hook(input, object : HookCallback() {
             override fun intercept(chain: XposedInterface.Chain): Any? {
                 if (Looper.myLooper() === main.looper && connected()) {
                     when ((chain.getArg(0) as? MotionEvent)?.actionMasked) {
@@ -237,7 +235,7 @@ internal class LauncherMotion(
         }, priority = 10000)
     }
 
-    private fun installSimulator() {
+    private fun installSimulator(registration: HookTransaction) {
         val simulator = type(Names.SIMULATOR)
         val params = type(Names.TRANSFORM)
         val bounds = simulator.checked("getCurrentRect", RectF::class.java)
@@ -245,7 +243,7 @@ internal class LauncherMotion(
         val radius = simulator.checked("getCurrentCornerRadius", java.lang.Float.TYPE)
         val alpha = params.checked("getTargetAlpha", java.lang.Float.TYPE)
         val build = simulator.checked("onBuildTargetParams", Void.TYPE, type(Names.PROPERTIES), targetType, params)
-        observe(build) { call ->
+        registration.observe(build) { call ->
             val target = call.args[1] ?: return@observe
             val id = task(target) ?: return@observe
             val opening = Reflect.getIntField(target, "mode") == 0
@@ -273,7 +271,7 @@ internal class LauncherMotion(
     private val properties = WeakHashMap<Any, Transform>()
 
     /** 各アニメーションの対象配列からアプリのレイヤーだけを対応付ける。 */
-    private fun installTransactions() {
+    private fun installTransactions(registration: HookTransaction) {
         val targets = type(Names.TARGETS)
         val tx = type(Names.TRANSACTION)
         val props = type(Names.PROPERTIES)
@@ -281,7 +279,7 @@ internal class LauncherMotion(
         val constructors = targets.declaredConstructors.filter { it.parameterTypes.firstOrNull() == targetArray }
         check(constructors.isNotEmpty())
         for (constructor in constructors) {
-            handles += Hooks.hook(constructor, object : HookCallback() {
+            registration.hook(constructor, object : HookCallback() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (Looper.myLooper() !== main.looper || retired || endpoint == null || param.hasThrowable()) return
                     val apps = param.args.firstOrNull() as? Array<*> ?: return
@@ -298,7 +296,7 @@ internal class LauncherMotion(
                 }
             })
         }
-        observe(tx.checked("forSurface", props, SurfaceControl::class.java)) { call ->
+        registration.observe(tx.checked("forSurface", props, SurfaceControl::class.java)) { call ->
             val leash = call.args[0] as? SurfaceControl ?: return@observe
             val id = openingTasks[leash] ?: return@observe
             val owner = call.thisObject ?: return@observe
@@ -312,23 +310,23 @@ internal class LauncherMotion(
                 }
             properties[surface] = transform
         }
-        observe(props.checked("setMatrix", props, Matrix::class.java)) {
+        registration.observe(props.checked("setMatrix", props, Matrix::class.java)) {
             val transform = properties[it.thisObject]?.takeUnless { it.retired } ?: return@observe
             transform.matrix.set(it.args[0] as? Matrix ?: return@observe)
             transform.hasMatrix = true
         }
-        observe(props.checked("setWindowCrop", props, Rect::class.java)) {
+        registration.observe(props.checked("setWindowCrop", props, Rect::class.java)) {
             val transform = properties[it.thisObject]?.takeUnless { it.retired } ?: return@observe
             val crop = it.args[0] as? Rect
             if (crop == null) transform.crop.setEmpty() else transform.crop.set(crop)
         }
-        observe(props.checked("setAlpha", props, java.lang.Float.TYPE)) {
+        registration.observe(props.checked("setAlpha", props, java.lang.Float.TYPE)) {
             properties[it.thisObject]?.takeUnless { it.retired }?.alpha = it.args[0] as Float
         }
-        observe(props.checked("setCornerRadius", props, java.lang.Float.TYPE)) {
+        registration.observe(props.checked("setCornerRadius", props, java.lang.Float.TYPE)) {
             properties[it.thisObject]?.takeUnless { it.retired }?.radius = it.args[0] as Float
         }
-        observe(type(Names.APPLIER).checked("scheduleApply", Void.TYPE, tx)) {
+        registration.observe(type(Names.APPLIER).checked("scheduleApply", Void.TYPE, tx)) {
             val transforms = transactions.remove(it.args[0]) ?: return@observe
             for (transform in transforms) {
                 // 旧プロパティから後続の変換へ書き込ませない。
@@ -491,7 +489,7 @@ internal class LauncherMotion(
         deopt = null
         finish(reconnect = false)
         endpoint = null
-        handles.forEach { runCatching(it::unhook).onFailure(Hooks::log) }
+        handles.asReversed().forEach { runCatching(it::unhook).onFailure(Hooks::log) }
         handles.clear()
         transactions.clear()
         properties.clear()

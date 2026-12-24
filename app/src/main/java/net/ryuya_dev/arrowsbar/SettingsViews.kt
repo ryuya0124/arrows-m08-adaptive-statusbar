@@ -1,5 +1,6 @@
 package net.ryuya_dev.arrowsbar
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.SharedPreferences
@@ -309,6 +310,8 @@ internal class SettingsViews(
             setTextColor(palette.onSurface)
             text = labels[current] + "  ▾"
             setOnClickListener {
+                val context = this@SettingsViews.context
+                if (context is Activity && (context.isFinishing || context.isDestroyed)) return@setOnClickListener
                 AlertDialog.Builder(context).setTitle(title)
                     .setSingleChoiceItems(labels.toTypedArray(), current) { dialog, index ->
                         current = index

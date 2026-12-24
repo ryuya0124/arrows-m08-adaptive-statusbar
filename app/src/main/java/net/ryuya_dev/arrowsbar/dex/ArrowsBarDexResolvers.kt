@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import java.lang.reflect.Modifier
+import java.util.concurrent.RejectedExecutionException
+import net.ryuya_dev.arrowsbar.BackgroundExecutors
 import net.ryuya_dev.arrowsbar.hook.Hooks
 import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.result.ClassData
@@ -30,9 +32,17 @@ internal object ArrowsBarDexResolvers {
     private const val TARGET = "android.view.RemoteAnimationTarget"
     private const val DISPATCHER = "com.android.systemui.plugins.DarkIconDispatcher"
     private const val MODERN = "com.android.systemui.statusbar.pipeline.shared.ui.view.ModernStatusBarView"
+    private val worker = BackgroundExecutors.serial("ArrowsBarDex")
+
+    // 解析中は即座に見送り、空き状態を確認する場合だけワーカーと同期する。
+    fun readyForHotReload(): Boolean =
+        worker.activeCount == 0 && worker.queue.isEmpty() && BackgroundExecutors.awaitIdle(worker)
+
+    fun prepare(context: Context, current: () -> Boolean, ready: () -> Unit) =
+        prepare(context, current, onAborted = {}, ready = ready)
 
     /** キャッシュが揃えばすぐ適用し、未解析分のみを単一のワーカーで処理する。 */
-    fun prepare(context: Context, current: () -> Boolean, ready: () -> Unit) {
+    fun prepare(context: Context, current: () -> Boolean, onAborted: () -> Unit = {}, ready: () -> Unit) {
         val info = context.applicationInfo
         val target = DexFeatureCache.TargetInfo(
             info.sourceDir, context.createDeviceProtectedStorageContext().dataDir.path,
@@ -49,22 +59,29 @@ internal object ArrowsBarDexResolvers {
         val misses = scanners.filterKeys { cached[it] == null }
         val known = cached.values.mapNotNull { it?.bindings }
         if (misses.isEmpty()) {
-            if (!current()) return
+            if (!current()) return onAborted()
             DexSymbols.install(known)
             ready()
             return
         }
         val main = Handler(Looper.getMainLooper())
-        Thread({
-            val resolved = runCatching { DexFeatureCache.resolveFeaturesBatch(misses, target, current) }
-                .onFailure(Hooks::log).getOrDefault(emptyMap())
-            if (!current()) return@Thread
-            main.post {
-                if (!current()) return@post
-                DexSymbols.install(known + resolved.values)
-                ready()
+        try {
+            worker.execute {
+                val resolved = runCatching { DexFeatureCache.resolveFeaturesBatch(misses, target, current) }
+                    .onFailure(Hooks::log).getOrDefault(emptyMap())
+                // キューが終了している場合だけ、ワーカー側で直接後始末する。
+                val valid = current()
+                val posted = main.post {
+                    if (!valid || !current()) return@post onAborted()
+                    DexSymbols.install(known + resolved.values)
+                    ready()
+                }
+                if (!posted) onAborted()
             }
-        }, "ArrowsBarDex").start()
+        } catch (error: RejectedExecutionException) {
+            onAborted()
+            Hooks.log(error)
+        }
     }
 
     internal class Bindings : LinkedHashMap<String, String>() {

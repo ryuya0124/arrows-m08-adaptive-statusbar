@@ -33,27 +33,26 @@ internal object BatteryAdapter {
     private val standard = WeakHashMap<View, IntArray>()
     private val applied = WeakHashMap<View, Int>()
     private var applying = false
-    @Volatile private var type: Class<*>? = null
-    private lateinit var update: Method
-    private lateinit var iconField: Field
-    private lateinit var percentField: Field
+    private data class Contract(val type: Class<*>, val update: Method, val iconField: Field, val percentField: Field)
+    @Volatile private var contract: Contract? = null
 
     fun install(loader: ClassLoader) {
         val meter = Reflect.findClass(ArrowsBarDexResolvers.BATTERY, loader).asSubclass(LinearLayout::class.java)
-        iconField = meter.compatibleDeclaredField("mBatteryIconView").apply {
+        val iconField = meter.compatibleDeclaredField("mBatteryIconView").apply {
             check(ImageView::class.java.isAssignableFrom(type))
             isAccessible = true
         }
-        percentField = meter.compatibleDeclaredField("mBatteryPercentView").apply {
+        val percentField = meter.compatibleDeclaredField("mBatteryPercentView").apply {
             check(TextView::class.java.isAssignableFrom(type))
             isAccessible = true
         }
-        update = meter.compatibleDeclaredMethod("updateColors", Integer.TYPE, Integer.TYPE, Integer.TYPE)
+        val update = meter.compatibleDeclaredMethod("updateColors", Integer.TYPE, Integer.TYPE, Integer.TYPE)
             .apply { check(returnType == Void.TYPE); isAccessible = true }
+        val resolved = Contract(meter, update, iconField, percentField)
         HookRegistry.hook(update, object : HookCallback() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 if (Looper.myLooper() !== Looper.getMainLooper()) return
-                if (applying) return
+                if (contract !== resolved || applying) return
                 val view = param.thisObject as? View ?: return
                 val original = IntArray(3) { param.args[it] as Int }
                 standard[view] = original
@@ -63,13 +62,13 @@ internal object BatteryAdapter {
                 param.args[2] = adaptive
             }
         })
-        type = meter
+        contract = resolved
     }
 
-    fun supports(view: View?) = type?.isInstance(view) == true
-    fun icon(view: View) = iconField.get(view) as? ImageView
-    fun percent(view: View) = percentField.get(view) as? TextView
-    fun health() = if (type != null) "ready" else "inactive"
+    fun supports(view: View?) = contract?.type?.isInstance(view) == true
+    fun icon(view: View) = contract?.takeIf { it.type.isInstance(view) }?.iconField?.get(view) as? ImageView
+    fun percent(view: View) = contract?.takeIf { it.type.isInstance(view) }?.percentField?.get(view) as? TextView
+    fun health() = if (contract != null) "ready" else "inactive"
 
     internal fun background(color: Int, original: Int) =
         (color and 0x00ffffff) or (original and -0x1000000)
@@ -89,6 +88,7 @@ internal object BatteryAdapter {
     }
 
     private fun paint(view: View, fill: Int, background: Int, single: Int): Boolean {
+        val update = contract?.update ?: return false
         applying = true
         return try {
             runCatching { update.invoke(view, fill, background, single) }.onFailure(Hooks::log).isSuccess
@@ -110,8 +110,12 @@ internal object BatteryAdapter {
     }
 
     fun reset() {
-        applied.keys.toList().forEach(::restore)
-        standard.clear()
-        type = null
+        try {
+            applied.keys.toList().forEach { runCatching { restore(it) }.onFailure(Hooks::log) }
+        } finally {
+            applied.clear()
+            standard.clear()
+            contract = null
+        }
     }
 }

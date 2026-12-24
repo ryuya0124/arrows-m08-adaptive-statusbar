@@ -308,8 +308,7 @@ class StatusBarMotion(
                 frame.interactive,
             )
         if (timing!!.handedOff() && visibleOverlay() == null) {
-            val drawing = overlay ?: addOverlay(View.VISIBLE)
-            check(!drawing.removing)
+            val drawing = overlay?.takeUnless { it.removing } ?: addOverlay(View.VISIBLE)
             drawing.visibility = View.VISIBLE
             handoffs++
             Hooks.log(
@@ -324,7 +323,7 @@ class StatusBarMotion(
         if (firstWatch) main.postAtTime(watchdog, watchdogDeadline)
     }
 
-    private fun visibleOverlay(): Overlay? = overlay?.takeIf { it.visibility == View.VISIBLE }
+    private fun visibleOverlay(): Overlay? = overlay?.takeIf { !it.removing && it.visibility == View.VISIBLE }
 
     private fun addOverlay(visibility: Int): Overlay {
         val drawing = Overlay(context, this).apply { this.visibility = visibility }
@@ -544,9 +543,10 @@ class StatusBarMotion(
 
     fun overlaySurface(): SurfaceControl? {
         val drawing = visibleOverlay() ?: return null
-        val viewRoot = Reflect.callMethod(drawing, "getViewRootImpl")
-        if (viewRoot == null) return null
-        return Reflect.callMethod(viewRoot, "getSurfaceControl") as SurfaceControl?
+        return runCatching {
+            val viewRoot = Reflect.callMethod(drawing, "getViewRootImpl") ?: return@runCatching null
+            Reflect.callMethod(viewRoot, "getSurfaceControl") as? SurfaceControl
+        }.getOrNull()
     }
 
     fun waitingForSurface(): Boolean {
@@ -710,41 +710,34 @@ class StatusBarMotion(
         if (root.width <= 0 || root.height <= 0) return
         check(canvas.isHardwareAccelerated()) { "Hardware canvas required" }
         val alpha = Math.round(255 * opacity)
-        if (!active || leaves!!.isEmpty() || track.current() == null || alpha <= 0) return
+        val frame = track.current() ?: return
+        val content = leaves ?: return
+        if (!active || content.isEmpty() || alpha <= 0) return
         draws++
-        val f = track.current()
-        val scale: Float = f!!.width / root.getWidth()
+        val scale = frame.width / root.width
         val save = canvas.save()
-        clip.reset()
-        clip.addRoundRect(
-            f!!.x,
-            f!!.y,
-            f!!.x + f!!.width,
-            f!!.y + f!!.height,
-            f!!.radius,
-            f!!.radius,
-            Direction.CW,
-        )
-        canvas.clipPath(clip)
-        canvas.translate(f!!.x, f!!.y)
-        canvas.scale(scale, scale)
-        val layer =
-            canvas.saveLayerAlpha(
-                0f,
-                0f,
-                root.getWidth().toFloat(),
-                root.getHeight().toFloat(),
-                alpha,
+        try {
+            clip.reset()
+            clip.addRoundRect(
+                frame.x, frame.y, frame.x + frame.width, frame.y + frame.height,
+                frame.radius, frame.radius, Direction.CW,
             )
-        for (leaf in leaves!!) {
-            if (!leaf!!.view!!.isAttachedToWindow()) continue
-            val child = canvas.save()
-            canvas.clipRect(leaf!!.clip!!)
-            canvas.concat(leaf!!.transform)
-            leaf!!.view!!.draw(canvas)
-            canvas.restoreToCount(child)
+            canvas.clipPath(clip)
+            canvas.translate(frame.x, frame.y)
+            canvas.scale(scale, scale)
+            canvas.saveLayerAlpha(0f, 0f, root.width.toFloat(), root.height.toFloat(), alpha)
+            for (leaf in content) {
+                val view = leaf?.view ?: continue
+                if (!view.isAttachedToWindow) continue
+                val bounds = leaf.clip ?: continue
+                val child = canvas.save()
+                canvas.clipRect(bounds)
+                canvas.concat(leaf.transform)
+                view.draw(canvas)
+                canvas.restoreToCount(child)
+            }
+        } finally {
+            canvas.restoreToCount(save)
         }
-        canvas.restoreToCount(layer)
-        canvas.restoreToCount(save)
     }
 }

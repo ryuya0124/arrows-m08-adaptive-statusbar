@@ -14,6 +14,7 @@ import net.ryuya_dev.arrowsbar.dex.compatibleDeclaredMethod
 import net.ryuya_dev.arrowsbar.hook.HookCallback
 import net.ryuya_dev.arrowsbar.hook.Hooks
 import net.ryuya_dev.arrowsbar.hook.Reflect
+import net.ryuya_dev.arrowsbar.hook.hook
 
 internal object BatteryIconOnly {
     const val KEY = "battery_icon_only"
@@ -27,9 +28,8 @@ internal object BatteryIconOnly {
 
         override fun onViewDetachedFromWindow(view: View) = Unit
     }
-    private var meter: Class<*>? = null
-    private lateinit var mode: Field
-    private lateinit var update: Method
+    private data class Contract(val type: Class<*>, val mode: Field, val update: Method)
+    @Volatile private var contract: Contract? = null
     @Volatile private var bar = false
     @Volatile private var panel = false
 
@@ -49,46 +49,52 @@ internal object BatteryIconOnly {
 
     fun install(loader: ClassLoader) {
         val type = Reflect.findClass(ArrowsBarDexResolvers.BATTERY, loader).asSubclass(LinearLayout::class.java)
-        mode = type.compatibleDeclaredField("mShowPercentMode").apply {
+        val mode = type.compatibleDeclaredField("mShowPercentMode").apply {
             check(this.type == Integer.TYPE)
             isAccessible = true
         }
-        update = type.compatibleDeclaredMethod("updateShowPercent").apply {
+        val update = type.compatibleDeclaredMethod("updateShowPercent").apply {
             check(returnType == Void.TYPE)
             isAccessible = true
         }
-        HookRegistry.lifecycle(update to object : HookCallback() {
+        val resolved = Contract(type, mode, update)
+        val updatePercent = object : HookCallback() {
             override fun beforeHookedMethod(param: MethodHookParam) {
-                if (!bar && !panel) return
+                if (contract !== resolved || !bar && !panel) return
                 val view = param.thisObject as? View ?: return
                 if (!selected(view)) return
                 // 呼び出しごとに保存するため、再入時も外側の一時値が維持される。
-                param.setObjectExtra(KEY, mode.getInt(view))
-                mode.setInt(view, MODE_OFF)
+                param.setObjectExtra(KEY, resolved.mode.getInt(view))
+                resolved.mode.setInt(view, MODE_OFF)
             }
 
             override fun afterHookedMethod(param: MethodHookParam) {
                 val original = param.getObjectExtra(KEY) as? Int ?: return
-                mode.setInt(param.thisObject, original)
+                resolved.mode.setInt(param.thisObject, original)
             }
-        })
-        synchronized(watched) { meter = type }
+        }
         // コンストラクタ内では親階層が未確定なので、接続時にも再判定する。
-        HookRegistry.constructors(type, object : HookCallback() {
+        val observeMeter = object : HookCallback() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val view = param.thisObject as? View ?: return
-                if (!param.hasThrowable()) watch(view)
+                if (!param.hasThrowable() && contract === resolved) watch(view)
             }
-        })
+        }
+        HookRegistry.registerLifecycleTransaction { tx ->
+            tx.hook(resolved.update, updatePercent)
+            for (constructor in type.declaredConstructors) tx.hook(constructor, observeMeter)
+        }
+        synchronized(watched) { contract = resolved }
     }
 
     private fun watch(view: View) {
         synchronized(watched) {
-            if (meter != null && watched.put(view, Unit) == null) view.addOnAttachStateChangeListener(listener)
+            if (contract != null && watched.put(view, Unit) == null) view.addOnAttachStateChangeListener(listener)
         }
     }
 
     private fun refresh(view: View) {
+        val update = contract?.update ?: return
         runCatching {
             update.invoke(view)
             view.requestLayout()
@@ -101,13 +107,13 @@ internal object BatteryIconOnly {
         if (bar == statusBar && panel == quickPanel) return false
         bar = statusBar
         panel = quickPanel
-        val type = meter ?: return false
+        val type = contract?.type ?: return false
         fun visit(view: View) {
             if (type.isInstance(view)) {
                 watch(view)
                 refresh(view)
             }
-            else if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
+            else if (view is ViewGroup) for (i in 0 until view.childCount) view.getChildAt(i)?.let(::visit)
         }
         runCatching { WindowInspector.getGlobalWindowViews().forEach(::visit) }.onFailure(Hooks::log)
         return true
@@ -117,7 +123,7 @@ internal object BatteryIconOnly {
     fun reset() {
         configure(false, false)
         synchronized(watched) {
-            meter = null
+            contract = null
             watched.keys.toList().forEach { view ->
                 runCatching { view.removeOnAttachStateChangeListener(listener) }.onFailure(Hooks::log)
             }

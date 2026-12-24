@@ -1,16 +1,15 @@
 package net.ryuya_dev.arrowsbar
 
 import android.app.ActivityManager
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import android.os.UserManager
 import android.provider.Settings.Global
 import android.util.AtomicFile
+import dev.ryuya.xposedkit.CancelHandle
+import dev.ryuya.xposedkit.UnlockGate
 import net.ryuya_dev.arrowsbar.hook.Hooks
 import java.io.File
 import java.io.FileOutputStream
@@ -23,7 +22,6 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.ThreadFactory
 import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
-import kotlin.math.log
 
 /** 配色フックを登録する前に、異常終了の履歴を確認する。 */
 class CrashGuard private constructor(context: Context) {
@@ -36,30 +34,18 @@ class CrashGuard private constructor(context: Context) {
     ).apply { allowCoreThreadTimeOut(true) }
 
     private val receiverLock = Any()
-    private var unlockReceiver: BroadcastReceiver? = null
+    private var unlockHandle: CancelHandle? = null
     @Volatile private var retired: Boolean = false
 
     internal fun readyForHotReload() = BackgroundExecutors.awaitIdle(reports)
 
     internal fun retire() {
-        synchronized(receiverLock) { retired = true }
-        unregisterUnlockReceiver()
-        reports.shutdownNow()
-    }
-
-    private fun unregisterUnlockReceiver() {
-        val receiver = synchronized(receiverLock) {
-            unlockReceiver.also { unlockReceiver = null }
-        } ?: return
-        unregisterUnlockReceiver(receiver)
-    }
-
-    private fun unregisterUnlockReceiver(receiver: BroadcastReceiver) {
-        try {
-            context.unregisterReceiver(receiver)
-        } catch (_: IllegalArgumentException) {
-            /* 既に解除済みの場合は無視する。 */
+        val handle = synchronized(receiverLock) {
+            retired = true
+            unlockHandle.also { unlockHandle = null }
         }
+        handle?.cancel()
+        reports.shutdownNow()
     }
 
     private var state: CrashLoopState = CrashLoopState()
@@ -71,10 +57,12 @@ class CrashGuard private constructor(context: Context) {
         file = AtomicFile(File(device.getFilesDir(), "arrowsbar-crash-guard.properties"))
     }
 
+    @Synchronized
     fun allowsHooks(): Boolean {
         return !state.blocked
     }
 
+    @Synchronized
     @Throws(IOException::class)
     fun arm() {
         val pid = Process.myPid()
@@ -84,6 +72,7 @@ class CrashGuard private constructor(context: Context) {
         armed = true
     }
 
+    @Synchronized
     fun disarm() {
         if (!armed) return
         armed = false
@@ -100,6 +89,7 @@ class CrashGuard private constructor(context: Context) {
         }
     }
 
+    @Synchronized
     fun initializationFailed(error: Throwable?) {
         if (armed) {
             armed = false
@@ -129,45 +119,32 @@ class CrashGuard private constructor(context: Context) {
     }
 
     private fun publishWhenUnlocked() {
-        if (synchronized(receiverLock) { retired }) return
-        if (
-            (context.getSystemService<UserManager?>(UserManager::class.java)?.isUserUnlocked() ==
-                true)
-        ) {
-            publish()
+        synchronized(receiverLock) {
+            if (retired || unlockHandle != null) return
+            // 登録中の同期通知でも、完了した待機を再び保持しないようにする。
+            unlockHandle = CancelHandle.NO_OP
+        }
+        val handle = try {
+            UnlockGate.whenUnlocked(context) {
+                val stopped = synchronized(receiverLock) {
+                    unlockHandle = null
+                    retired
+                }
+                if (!stopped) publish()
+            }
+        } catch (error: Throwable) {
+            synchronized(receiverLock) { unlockHandle = null }
+            Hooks.log("ArrowsBar: unlock receiver registration failed: $error")
             return
         }
-        val receiver: BroadcastReceiver =
-            object : BroadcastReceiver() {
-                private var handled: Boolean = false
-
-                override fun onReceive(c: Context?, i: Intent?) {
-                    if (handled) return
-                    handled = true
-                    unregisterUnlockReceiver()
-                    if (!synchronized(receiverLock) { retired }) publish()
-                }
-            }
-        synchronized(receiverLock) {
-            if (retired || unlockReceiver != null) return
-            unlockReceiver = receiver
+        val cancelled = synchronized(receiverLock) {
+            if (!retired && unlockHandle === CancelHandle.NO_OP) unlockHandle = handle
+            retired
         }
-        try {
-            context.registerReceiver(
-                receiver,
-                IntentFilter(Intent.ACTION_USER_UNLOCKED),
-                Context.RECEIVER_NOT_EXPORTED,
-            )
-            // 登録中に retire が参照を消した場合も、登録した実体を確実に解除する。
-            if (synchronized(receiverLock) { retired }) unregisterUnlockReceiver(receiver)
-        } catch (error: Throwable) {
-            synchronized(receiverLock) {
-                if (unlockReceiver === receiver) unlockReceiver = null
-            }
-            Hooks.log("ArrowsBar: unlock receiver registration failed: $error")
-        }
+        if (cancelled) handle.cancel()
     }
 
+    @Synchronized
     private fun publish() {
         val result = Bundle()
         // 新規エンジンがまだなくても更新前のホーム接続を無効化する。
@@ -274,6 +251,7 @@ class CrashGuard private constructor(context: Context) {
 
         @JvmStatic
         fun failClosed(context: Context, error: Throwable?) {
+            val app = context.applicationContext ?: context
             Hooks.log("ArrowsBar: guard unavailable; hooks not installed: " + error)
             Thread(
                     Runnable {
@@ -281,7 +259,7 @@ class CrashGuard private constructor(context: Context) {
                             val data = Bundle()
                             data.putBoolean("blocked", true)
                             data.putString("cause", "guard_error")
-                            ConfigProviderClient.call(context, "guard_status", null, data)
+                            ConfigProviderClient.call(app, "guard_status", null, data)
                         } catch (ignored: Throwable) {}
                     },
                     "ArrowsBarGuardFailure",

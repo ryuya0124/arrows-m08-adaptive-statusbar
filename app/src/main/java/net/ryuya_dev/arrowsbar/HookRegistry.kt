@@ -1,78 +1,82 @@
 package net.ryuya_dev.arrowsbar
 
+import dev.ryuya.xposedkit.HookTransaction
+import java.lang.reflect.Method
 import net.ryuya_dev.arrowsbar.hook.HookCallback
 import net.ryuya_dev.arrowsbar.hook.HookCallback.Unhook
 import net.ryuya_dev.arrowsbar.hook.Hooks
 import net.ryuya_dev.arrowsbar.hook.Reflect
-import java.lang.reflect.Method
-import java.util.ArrayList
-import kotlin.jvm.JvmStatic
-import kotlin.math.log
+import net.ryuya_dev.arrowsbar.hook.hook
 
 /** このモジュールが登録したフックのみを管理する。 */
 object HookRegistry {
+    private val lock = Any()
+    private val hooks = mutableListOf<Unhook>()
+    private val lifecycle = mutableListOf<Unhook>()
+
     internal fun constructors(type: Class<*>, callback: HookCallback) {
-        lifecycle.addAll(Hooks.hookAllConstructors(type, callback))
+        val installed = Hooks.hookAllConstructors(type, callback)
+        synchronized(lock) { lifecycle.addAll(installed) }
     }
 
     internal fun hook(method: Method, callback: HookCallback) {
-        hooks.add(Hooks.hook(method, callback))
+        val installed = Hooks.hook(method, callback)
+        synchronized(lock) { hooks.add(installed) }
     }
-
-    private val hooks: MutableList<Unhook?> = ArrayList<Unhook?>()
-    private val lifecycle: MutableList<Unhook?> = ArrayList<Unhook?>()
 
     @JvmStatic
     fun hook(owner: Class<*>?, name: String?, vararg parameters: Any?) {
-        HookRegistry.hooks.add(Reflect.findAndHookMethod(owner!!, name!!, *parameters))
+        val installed = Reflect.findAndHookMethod(requireNotNull(owner), requireNotNull(name), *parameters)
+        synchronized(lock) { hooks.add(installed) }
     }
 
     @JvmStatic
     fun lifecycle(owner: Class<*>?, name: String?, callback: HookCallback?) {
-        HookRegistry.lifecycle.addAll(Hooks.hookAllMethods(owner!!, name, callback!!))
+        val installed = Hooks.hookAllMethods(requireNotNull(owner), name, requireNotNull(callback))
+        synchronized(lock) { lifecycle.addAll(installed) }
     }
 
-    /** 一部の登録に失敗した場合は同じ機能のフックだけを巻き戻す。 */
     internal fun lifecycle(vararg callbacks: Pair<Method, HookCallback>) = register(lifecycle, callbacks)
 
     internal fun hooks(vararg callbacks: Pair<Method, HookCallback>) = register(hooks, callbacks)
 
-    private fun register(destination: MutableList<Unhook?>, callbacks: Array<out Pair<Method, HookCallback>>) {
-        val installed = mutableListOf<Unhook?>()
+    internal fun registerLifecycleTransaction(install: (HookTransaction) -> Unit) =
+        registerTransaction(lifecycle, install)
+
+    private fun register(destination: MutableList<Unhook>, callbacks: Array<out Pair<Method, HookCallback>>) {
+        registerTransaction(destination) { tx ->
+            for ((method, callback) in callbacks) tx.hook(method, callback)
+        }
+    }
+
+    /** 一部の登録に失敗した場合は同じ機能のフックだけを巻き戻す。 */
+    internal fun registerTransaction(destination: MutableList<Unhook>, install: (HookTransaction) -> Unit) {
+        val tx = HookTransaction(onError = Hooks::log)
         try {
-            for ((method, callback) in callbacks) installed.add(Hooks.hook(method, callback))
-            destination.addAll(installed)
-        } catch (error: Throwable) {
-            clear(installed)
-            throw error
+            install(tx)
+            val installed = tx.commit().map(::Unhook)
+            synchronized(lock) { destination.addAll(installed) }
+        } finally {
+            tx.rollback()
         }
     }
 
     @JvmStatic
-    fun colorCount(): Int {
-        return HookRegistry.hooks.size
-    }
+    fun colorCount(): Int = synchronized(lock) { hooks.size }
 
-    @JvmStatic
-    private fun clear(handles: MutableList<Unhook?>) {
-        for (hook in handles) {
-            try {
-                hook!!.unhook()
-            } catch (error: Throwable) {
-                Hooks.log(error)
-            }
+    private fun clear(handles: MutableList<Unhook>) {
+        val snapshot = synchronized(lock) { handles.toList().also { handles.clear() } }
+        for (hook in snapshot.asReversed()) {
+            runCatching { hook.unhook() }.onFailure(Hooks::log)
         }
-        handles.clear()
     }
 
     @JvmStatic
-    fun clearColors() {
-        HookRegistry.clear(HookRegistry.hooks)
-    }
+    fun clearColors() = clear(hooks)
 
     @JvmStatic
     fun clear() {
-        HookRegistry.clearColors()
-        HookRegistry.clear(HookRegistry.lifecycle)
+        clearColors()
+        clear(lifecycle)
     }
 }

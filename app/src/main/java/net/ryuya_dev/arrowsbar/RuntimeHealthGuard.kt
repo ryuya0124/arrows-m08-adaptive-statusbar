@@ -114,24 +114,29 @@ private fun sampleHealth(context: Context): HealthSample {
         Files.newDirectoryStream(File("/proc/self/fd").toPath()).use { it.count() }
     }
     val runtime = Runtime.getRuntime()
+    val maxMemory = runtime.maxMemory()
     return HealthSample(
         availableKiB = memory?.get("MemAvailable") ?: info?.availMem?.takeIf { it > 0 }?.div(1024),
         lowMemory = info?.lowMemory == true,
         swapFreeRatio = if (total != null && total > 0 && free != null) free.toDouble() / total else null,
         descriptors = count,
         descriptorLimit = limit,
-        heapRatio = (runtime.totalMemory() - runtime.freeMemory()).toDouble() / runtime.maxMemory(),
+        heapRatio = if (maxMemory > 0) (runtime.totalMemory() - runtime.freeMemory()).toDouble() / maxMemory else null,
         exhausted = exhausted,
     )
 }
 
 /** 異常時はワーカーから即座に入口を閉じ、メインスレッドで解放してから復帰を許可する。 */
 internal class RuntimeHealthGuard(
-    private val context: Context,
-    private val main: Handler,
+    private val readSample: () -> HealthSample,
+    private val elapsedRealtime: () -> Long,
+    private val post: (Runnable) -> Boolean,
     private val pause: () -> Unit,
     private val resume: () -> Unit,
 ) {
+    constructor(context: Context, main: Handler, pause: () -> Unit, resume: () -> Unit) :
+        this({ sampleHealth(context) }, SystemClock::elapsedRealtime, main::post, pause, resume)
+
     companion object {
         @Volatile var bypassed = false
             private set
@@ -149,13 +154,13 @@ internal class RuntimeHealthGuard(
 
     private fun poll() {
         val sample = try {
-            sampleHealth(context)
+            readSample()
         } catch (_: OutOfMemoryError) {
             HealthSample(exhausted = true)
         } catch (error: Throwable) {
             HealthSample(exhausted = isDescriptorExhaustion(error))
         }
-        policy.observe(sample, SystemClock.elapsedRealtime())
+        policy.observe(sample, elapsedRealtime())
         synchronized(this) {
             if (closed) return
             pressure = policy.pressure
@@ -164,7 +169,7 @@ internal class RuntimeHealthGuard(
                 lastStop = stop
                 val request = ++revision
                 if (stop) bypassed = true
-                main.post {
+                val posted = post {
                     synchronized(this) {
                         if (closed || !stop && request != revision) return@post
                         if (!stop) bypassed = false
@@ -172,14 +177,19 @@ internal class RuntimeHealthGuard(
                     Hooks.log("ArrowsBar: runtime health stopped=$stop")
                     if (stop) pause() else resume()
                 }
+                // 通知が受理されなかったときは、次の計測でも同じ状態を通知できるようにする。
+                if (!posted) lastStop = null
             }
-            worker.schedule(::poll, policy.delaySeconds, TimeUnit.SECONDS)
+            runCatching { worker.schedule(::poll, policy.delaySeconds, TimeUnit.SECONDS) }
         }
     }
 
     @Synchronized
     fun close() {
+        if (closed) return
         closed = true
+        bypassed = false
+        pressure = false
         worker.shutdownNow()
     }
 }

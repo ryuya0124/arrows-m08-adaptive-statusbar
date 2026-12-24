@@ -49,6 +49,8 @@ class MainActivity : Activity() {
     private var vectorState = VectorSafetyState.UNKNOWN
     private var vectorAccess: RootAccess? = null
     private var checkingVector = false
+    private var checkingRoot = false
+    private var activeDialog: AlertDialog? = null
     private lateinit var statusPage: LinearLayout
     private lateinit var informationPage: LinearLayout
     private var vectorLocked = false
@@ -195,7 +197,8 @@ class MainActivity : Activity() {
         var suppression = (prefs.getFloat("hysteresis", .15f) * 100).roundToInt().coerceIn(0, 50)
         fun updateSummary() {
             summary.text = SettingsUiFormatter.advancedSummary(
-                resources.configuration.locales[0], getString(R.string.advanced_summary),
+                resources.configuration.locales.takeIf { !it.isEmpty }?.get(0) ?: Locale.getDefault(),
+                getString(R.string.advanced_summary),
                 fade, rate, labels[algorithm], suppression,
             )
         }
@@ -363,13 +366,14 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _, checked -> BootSettings.setEnabled(this@MainActivity, checked) }
         }
         ui.note(settings, R.string.start_on_boot_detail)
-        ui.divider(settings)
-        val tags = listOf("", "ja", "en")
-        val names = listOf(getString(R.string.system_default), "日本語", "English")
-        val locales = getSystemService(LocaleManager::class.java)
-        val current = locales.applicationLocales.get(0)?.language.orEmpty()
-        ui.dropdown(settings, R.string.language, names, resolveLanguageIndex(current, tags)) { index ->
-            locales.applicationLocales = LocaleList.forLanguageTags(tags[index])
+        getSystemService(LocaleManager::class.java)?.let { locales ->
+            ui.divider(settings)
+            val tags = listOf("", "ja", "en")
+            val names = listOf(getString(R.string.system_default), "日本語", "English")
+            val current = locales.applicationLocales.takeIf { !it.isEmpty }?.get(0)?.language.orEmpty()
+            ui.dropdown(settings, R.string.language, names, resolveLanguageIndex(current, tags)) { index ->
+                locales.applicationLocales = LocaleList.forLanguageTags(tags[index])
+            }
         }
         ui.divider(settings)
         ui.heading(settings, R.string.theme, small = true)
@@ -469,11 +473,7 @@ class MainActivity : Activity() {
                         GuardResetOutcome.SAVE_FAILED -> R.string.guard_reload_failed
                     })
                 }
-                AlertDialog.Builder(this)
-                    .setTitle(R.string.guard_title)
-                    .setMessage(message)
-                    .setPositiveButton(R.string.close, null)
-                    .show()
+                showDialog(R.string.guard_title, message)
             }
         }
     }
@@ -485,17 +485,36 @@ class MainActivity : Activity() {
     }
 
     private fun checkRoot() {
+        if (checkingRoot) return
+        checkingRoot = true
         VectorDiagnostics.worker.execute {
-            val access = VectorDiagnostics.checkRoot()
+            val access = runCatching { VectorDiagnostics.checkRoot() }.getOrDefault(RootAccess.UNKNOWN)
             handler.post {
+                checkingRoot = false
                 if (isFinishing || isDestroyed) return@post
-                AlertDialog.Builder(this)
-                    .setTitle(R.string.root_status)
-                    .setMessage(access.message)
-                    .setPositiveButton(R.string.close, null)
-                    .show()
+                showDialog(R.string.root_status, getString(access.message))
             }
         }
+    }
+
+    private fun showDialog(titleRes: Int, message: String) {
+        activeDialog?.dismiss()
+        activeDialog = null
+        if (isFinishing || isDestroyed || window?.decorView?.windowToken == null) return
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(titleRes)
+            .setMessage(message)
+            .setPositiveButton(R.string.close, null)
+            .create()
+        dialog.setOnDismissListener { if (activeDialog === dialog) activeDialog = null }
+        runCatching { dialog.show() }.onSuccess { activeDialog = dialog }
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        activeDialog?.dismiss()
+        activeDialog = null
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {

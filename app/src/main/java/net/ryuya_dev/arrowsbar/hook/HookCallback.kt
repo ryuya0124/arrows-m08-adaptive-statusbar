@@ -80,9 +80,9 @@ abstract class HookCallback {
         return param.result
     }
 
-    class Unhook(private val handle: XposedInterface.HookHandle) {
+    class Unhook(internal val rawHandle: XposedInterface.HookHandle) {
         fun unhook() {
-            handle.unhook()
+            rawHandle.unhook()
         }
     }
 }

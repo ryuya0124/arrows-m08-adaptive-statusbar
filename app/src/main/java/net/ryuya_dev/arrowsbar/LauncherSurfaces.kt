@@ -9,11 +9,13 @@ import android.os.Looper
 import android.os.Parcel
 import android.os.SystemClock
 import android.view.SurfaceControl
+import dev.ryuya.xposedkit.HookTransaction
 import io.github.libxposed.api.XposedInterface
 import java.util.WeakHashMap
 import net.ryuya_dev.arrowsbar.hook.HookCallback
 import net.ryuya_dev.arrowsbar.hook.Hooks
 import net.ryuya_dev.arrowsbar.hook.Reflect
+import net.ryuya_dev.arrowsbar.hook.hook
 
 /** 受信したアプリのサーフェスだけをメインスレッドで追跡する。弱参照のキーを値に持たせない。 */
 internal class LauncherSurfaces(
@@ -107,6 +109,10 @@ internal class LauncherSurfaces(
     }
 
     fun install(type: Class<*>, handles: MutableList<HookCallback.Unhook>) {
+        HookRegistry.registerTransaction(handles) { install(type, it) }
+    }
+
+    fun install(type: Class<*>, tx: HookTransaction) {
         val registration = object : HookCallback() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 if (param.hasThrowable() || !owner.connected()) return
@@ -115,31 +121,35 @@ internal class LauncherSurfaces(
                 else main.post { runCatching { register(target) }.onFailure(Hooks::log) }
             }
         }
-        handles += Hooks.hook(type.getDeclaredConstructor(Parcel::class.java), registration)
+        tx.hook(type.getDeclaredConstructor(Parcel::class.java), registration)
         // 一部の遷移はホーム側で対象を組み立てるため、通常のコンストラクタも拾う。
         for (constructor in type.declaredConstructors) {
-            if (constructor.parameterTypes.firstOrNull() == Integer.TYPE)
-                runCatching { handles += Hooks.hook(constructor, registration) }.onFailure(Hooks::log)
+            if (constructor.parameterTypes.firstOrNull() == Integer.TYPE) tx.hook(constructor, registration)
         }
 
-        fun observe(name: String, vararg params: Class<*>, receiver: Class<*> = transaction) {
+        fun observe(name: String, vararg params: Class<*>, ownerType: Class<*> = transaction) {
             val method = try {
-                receiver.getDeclaredMethod(name, *params)
+                ownerType.getDeclaredMethod(name, *params)
             } catch (_: NoSuchMethodException) {
                 return
             }
             val matrixObject = name == "setMatrix" && params.size == 3
-            handles += Hooks.hook(method, object : HookCallback() {
+            val argumentCount = params.size
+            tx.hook(method, object : HookCallback() {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
                     // 通常時には引数の配列化もフック用オブジェクトの生成も行わない。
                     if (Looper.myLooper() !== main.looper || trackedTargets.isEmpty() || !owner.connected())
                         return chain.proceed()
                     val result = chain.proceed()
                     try {
+                        val receiver = chain.thisObject ?: return result
                         when (name) {
-                            "apply" -> commit(chain.thisObject!!)
-                            "applyTransactionOnDraw" -> if (result == true) chain.args[0]?.let(::commit)
-                            else -> update(chain.thisObject!!, name, matrixObject, chain.args)
+                            "apply" -> commit(receiver)
+                            "applyTransactionOnDraw" -> if (result == true) chain.args.firstOrNull()?.let(::commit)
+                            else -> {
+                                val args = chain.args
+                                if (args.size == argumentCount) update(receiver, name, matrixObject, args)
+                            }
                         }
                     } catch (error: Throwable) {
                         clear()
@@ -161,13 +171,12 @@ internal class LauncherSurfaces(
         observe("setLayer", surface, Integer.TYPE)
         observe("apply")
         observe("apply", java.lang.Boolean.TYPE)
-        runCatching {
-            observe("applyTransactionOnDraw", transaction, receiver = Class.forName("android.view.ViewRootImpl"))
-        }.onFailure(Hooks::log)
+        val viewRoot = runCatching { Class.forName("android.view.ViewRootImpl") }.onFailure(Hooks::log).getOrNull()
+        if (viewRoot != null) observe("applyTransactionOnDraw", transaction, ownerType = viewRoot)
     }
 
     private fun update(tx: Any, name: String, matrixObject: Boolean, args: List<*>) {
-        val target = trackedTargets[args[0]] ?: return
+        val target = trackedTargets[args.firstOrNull()] ?: return
         val change = batches.getOrPut(tx) { Batch() }.edit(target)
         when (name) {
             "setPosition" -> {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.database.ContentObserver
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
+import net.ryuya_dev.arrowsbar.hook.Hooks
 
 /** 両ホストで共有する監視処理。プロバイダーとの通信や監視登録は専用スレッドに限定する。 */
 internal class VectorHostGate(private val context: Context) {
@@ -73,10 +74,19 @@ internal class VectorHostGate(private val context: Context) {
         return copy(startTime = ticks)
     }
 
+    @Synchronized
     fun close() {
+        if (closed) return
         closed = true
         snapshot = null
-        worker.execute { if (registered) runCatching { context.contentResolver.unregisterContentObserver(changes) } }
+        runCatching {
+            worker.execute {
+                if (registered) {
+                    registered = false
+                    runCatching { context.contentResolver.unregisterContentObserver(changes) }.getOrElse(Hooks::log)
+                }
+            }
+        }.getOrElse(Hooks::log)
         worker.shutdown()
     }
 }

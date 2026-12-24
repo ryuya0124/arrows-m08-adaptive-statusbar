@@ -1,11 +1,13 @@
 package net.ryuya_dev.arrowsbar.hook
 
 import dev.ryuya.xposedkit.AutoDeoptSession
+import dev.ryuya.xposedkit.CancelHandle
+import dev.ryuya.xposedkit.HookTransaction
+import dev.ryuya.xposedkit.HotReloadGate
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Executable
 import java.lang.reflect.Method
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.locks.ReentrantReadWriteLock
 import net.ryuya_dev.arrowsbar.RuntimeHealthGuard
 import net.ryuya_dev.arrowsbar.dex.DexSymbols
 
@@ -14,29 +16,22 @@ object Hooks {
     @Volatile private var framework: XposedInterface? = null
     private val deoptSession = ThreadLocal<AutoDeoptSession?>()
     private val ids = AtomicLong()
-    private val calls = ReentrantReadWriteLock()
-    @Volatile private var retiresInPlace = false
-    @Volatile internal var retired = false
-        private set
+    @Volatile private var gate = HotReloadGate(onError = ::log)
+    internal val retired: Boolean get() = gate.isRetired
 
-    fun enableRetirement() { retiresInPlace = true }
+    fun enableRetirement() = gate.track()
 
-    fun stopDispatch(save: () -> Unit): Boolean {
-        val lock = calls.writeLock()
-        if (!lock.tryLock()) return false
-        try {
-            save()
-            retired = true
-            return true
-        } finally {
-            lock.unlock()
-        }
-    }
+    fun stopDispatch(save: () -> Unit): Boolean = gate.tryRetire(save)
+
+    fun addRetireAction(action: CancelHandle): CancelHandle = gate.addRetireAction(action)
+
+    fun addRetireAction(action: () -> Unit): CancelHandle = gate.addRetireAction(action)
 
     @JvmStatic
     fun attach(api: XposedInterface) {
         check(api.apiVersion >= 102) { "libxposed API 102 required" }
         framework = api
+        gate = HotReloadGate(onError = ::log)
         api.log(4, "ArrowsModule", "libxposed API 102 attached")
     }
 
@@ -59,6 +54,7 @@ object Hooks {
 
     @JvmStatic
     fun hook(method: Executable, callback: HookCallback, priority: Int? = null): HookCallback.Unhook {
+        val currentGate = gate
         val handle =
             api()
                 .hook(method)
@@ -66,16 +62,8 @@ object Hooks {
                 .setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
                 .setId("arrows-${ids.incrementAndGet()}")
                 .intercept { chain ->
-                    if (retired || RuntimeHealthGuard.bypassed) chain.proceed()
-                    else if (!retiresInPlace) callback.intercept(chain)
-                    else {
-                        val lock = calls.readLock()
-                        lock.lock()
-                        try {
-                            if (retired || RuntimeHealthGuard.bypassed) chain.proceed() else callback.intercept(chain)
-                        } finally {
-                            lock.unlock()
-                        }
+                    currentGate.invoke(chain) {
+                        if (RuntimeHealthGuard.bypassed) chain.proceed() else callback.intercept(chain)
                     }
                 }
         val session = deoptSession.get()
@@ -101,29 +89,32 @@ object Hooks {
         name: String?,
         callback: HookCallback,
     ): MutableSet<HookCallback.Unhook> {
-        val installed = linkedSetOf<HookCallback.Unhook>()
-        try {
-            for (method in type.declaredMethods) if (method.name == DexSymbols.member(type, name!!, method.parameterTypes))
-                installed += hook(method, callback)
-            return installed
-        } catch (error: Throwable) {
-            installed.forEach { it.unhook() }
-            throw error
+        val methodName = requireNotNull(name)
+        val methods = type.declaredMethods.filter {
+            it.name == DexSymbols.member(type, methodName, it.parameterTypes)
         }
+        return hookAll(methods, callback)
     }
 
     @JvmStatic
     fun hookAllConstructors(
         type: Class<*>,
         callback: HookCallback,
-    ): MutableSet<HookCallback.Unhook> {
+    ): MutableSet<HookCallback.Unhook> = hookAll(type.declaredConstructors.asIterable(), callback)
+
+    private fun hookAll(members: Iterable<Executable>, callback: HookCallback): MutableSet<HookCallback.Unhook> {
+        val tx = HookTransaction(onError = ::log)
         val installed = linkedSetOf<HookCallback.Unhook>()
         try {
-            for (constructor in type.declaredConstructors) installed += hook(constructor, callback)
+            for (member in members) {
+                val handle = hook(member, callback)
+                tx.addHook(handle.rawHandle)
+                installed += handle
+            }
+            tx.commit()
             return installed
-        } catch (error: Throwable) {
-            installed.forEach { it.unhook() }
-            throw error
+        } finally {
+            tx.rollback()
         }
     }
 
@@ -141,4 +132,9 @@ object Hooks {
     fun log(error: Throwable) {
         framework?.log(6, "ArrowsModule", error.toString(), error)
     }
+}
+
+/** 登録が成功した時点で、同じトランザクションの巻き戻し対象に加える。 */
+internal fun HookTransaction.hook(method: Executable, callback: HookCallback, priority: Int? = null) {
+    addHook(Hooks.hook(method, callback, priority).rawHandle)
 }

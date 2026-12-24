@@ -17,7 +17,11 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import dev.ryuya.xposedkit.AutoDeoptSession
+import dev.ryuya.xposedkit.CancelHandle
 import dev.ryuya.xposedkit.FileDeoptCacheStore
+import dev.ryuya.xposedkit.PendingOldHooks
+import dev.ryuya.xposedkit.ProcessGuards
+import dev.ryuya.xposedkit.UnlockGate
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
@@ -35,7 +39,6 @@ import net.ryuya_dev.arrowsbar.hook.HookCallback
 import net.ryuya_dev.arrowsbar.hook.HookCallback.MethodHookParam
 import net.ryuya_dev.arrowsbar.hook.Hooks
 import net.ryuya_dev.arrowsbar.hook.Reflect
-import net.ryuya_dev.arrowsbar.startup.FirstUnlockGate
 
 class HookEntry : XposedModule() {
     private var processName: String? = null
@@ -50,7 +53,7 @@ class HookEntry : XposedModule() {
     override fun onPackageReady(param: PackageReadyParam) {
         if (!param.isFirstPackage) return
         val name = param.packageName
-        if (processName != name || (name != SYSTEM_UI && name != LAUNCHER)) {
+        if (!isEligibleHostProcess(name, processName, param.isFirstPackage)) {
             detach()
             return
         }
@@ -84,7 +87,8 @@ class HookEntry : XposedModule() {
         if (vector?.allowsHotReload() != true) return@run false
         val context = host ?: return@run false
         // 初回解除の待機中は受信登録を引き継げない。実行中のワーカーは完了後に更新する。
-        if (waitingForUnlock || openingGuard || engine?.readyForHotReload() == false || guard?.readyForHotReload() == false ||
+        if (waitingForUnlock || openingGuardFor != null || !ArrowsBarDexResolvers.readyForHotReload() ||
+            engine?.readyForHotReload() == false || guard?.readyForHotReload() == false ||
             launcher?.readyForHotReload() == false) return@run false
         // ワーカー待機中に世代や検査結果が変わっていないことを解除直前にも確認する。
         if (vector?.allowsHotReload() != true) return@run false
@@ -101,22 +105,37 @@ class HookEntry : XposedModule() {
     }
 
     override fun onHotReloaded(param: HotReloadedParam) {
-        val state = requireNotNull(param.savedInstanceState as? Array<*>)
-        val context = state[0] as Context
-        check(context.packageName == param.processName && param.processName in setOf(SYSTEM_UI, LAUNCHER))
-        val initialized = MainThreadReload.run(main) {
-            param.oldHookHandles.forEach { it.unhook() }
-            onModuleLoaded(param)
-            initialize(context, state[1] as ClassLoader, reloading = true)
-            true
+        pendingOldHooks.track(param.oldHookHandles)
+        val state = param.savedInstanceState as? Array<*>
+        val context = state?.getOrNull(0) as? Context
+        val savedLoader = state?.getOrNull(1) as? ClassLoader
+        if (context == null || savedLoader == null || !runCatching {
+                isEligibleHostProcess(context.packageName, param.processName, isFirstPackage = true)
+            }.getOrDefault(false)) {
+            pendingOldHooks.unhookAll()
+            log(5, "ArrowsModule", "ArrowsBar: invalid hot reload state or host")
+            return
         }
-        if (!initialized) log(5, "ArrowsModule", "ArrowsBar: main thread reload timed out")
+        val initialized = runCatching {
+            MainThreadReload.run(main) {
+                onModuleLoaded(param)
+                Hooks.addRetireAction { pendingOldHooks.unhookAll() }
+                initialize(context, savedLoader, reloading = true)
+                true
+            }
+        }.onFailure { log(6, "ArrowsModule", "ArrowsBar: hot reload failed", it) }.getOrDefault(false)
+        if (!initialized) {
+            pendingOldHooks.unhookAll()
+            log(5, "ArrowsModule", "ArrowsBar: main thread reload timed out")
+        }
     }
 
     companion object {
         private const val SYSTEM_UI = "com.android.systemui"
         private const val LAUNCHER = "com.fujitsu.mobile_phone.fjhome"
-        private val main = Handler(Looper.getMainLooper())
+        private val main by lazy { Handler(Looper.getMainLooper()) }
+        private val pendingOldHooks = PendingOldHooks(onError = Hooks::log)
+        private val unlockHandle = AtomicReference<CancelHandle?>()
         private val clockWatches = WeakHashMap<View, ClockWatch>()
         @Volatile private var moduleRef: HookEntry? = null
         private var host: Context? = null
@@ -124,7 +143,7 @@ class HookEntry : XposedModule() {
         private var lifecycleDeopt: AutoDeoptSession? = null
         private var colorDeopt: AutoDeoptSession? = null
         private var guard: CrashGuard? = null
-        private var openingGuard = false
+        private var openingGuardFor: Long? = null
         @Volatile private var engine: Engine? = null
         private var launcher: LauncherMotion? = null
         private var health: RuntimeHealthGuard? = null
@@ -133,6 +152,19 @@ class HookEntry : XposedModule() {
         @Volatile private var generation = 0L
         private val bootstrap = AtomicReference<HookCallback.Unhook?>()
         private val bootstrapHandled = AtomicBoolean()
+
+        internal fun isEligibleHostProcess(
+            packageName: String,
+            processName: String?,
+            isFirstPackage: Boolean,
+            isolated: Boolean = ProcessGuards.isIsolatedProcess(),
+        ): Boolean = ProcessGuards.isEligibleAppProcess(
+            packageName = packageName,
+            processName = processName,
+            isFirstPackage = isFirstPackage,
+            requireMainProcess = true,
+            isolated = isolated,
+        ) && (packageName == SYSTEM_UI || packageName == LAUNCHER)
 
         internal fun createDeoptSession(context: Context, feature: String): AutoDeoptSession? {
             val module = moduleRef ?: return null
@@ -157,19 +189,29 @@ class HookEntry : XposedModule() {
             bootstrap.getAndSet(null)?.let { optional(it::unhook) }
         }
 
+        private fun clearUnlockWait() {
+            unlockHandle.getAndSet(null)?.let { optional(it::cancel) }
+        }
+
         private fun initialize(context: Context, classLoader: ClassLoader, reloading: Boolean = false) {
             if (Looper.myLooper() !== main.looper) {
                 main.post { initialize(context, classLoader, reloading) }
                 return
             }
-            if (host != null || Hooks.retired) return
+            if (host != null || Hooks.retired) {
+                if (reloading) pendingOldHooks.unhookAll()
+                return
+            }
             host = context
             loader = classLoader
             waitingForUnlock = true
             runCatching {
                 vector = VectorHostGate(context).also { it.start() }
-                FirstUnlockGate().run(context) {
+                Hooks.addRetireAction(::clearUnlockWait)
+                fun startMonitoring() {
+                    if (Hooks.retired || host !== context || !waitingForUnlock) return
                     waitingForUnlock = false
+                    clearUnlockWait()
                     runCatching {
                         val monitor = RuntimeHealthGuard(context, main, ::teardown) {
                             vector?.refresh()
@@ -179,46 +221,72 @@ class HookEntry : XposedModule() {
                         monitor.start()
                     }.onFailure(::stopHooks)
                 }
+                val handle = UnlockGate.whenUnlocked(context) {
+                    if (Looper.myLooper() === main.looper) startMonitoring()
+                    else if (!main.post { startMonitoring() }) pendingOldHooks.unhookAll()
+                }
+                unlockHandle.set(handle)
+                // 登録から戻る前に初回解除や終了処理が完了する場合がある。
+                if (!waitingForUnlock || Hooks.retired || host !== context) clearUnlockWait()
             }.onFailure(::stopHooks)
         }
 
         private fun prepare(context: Context, reloading: Boolean) {
-            val request = ++generation
+            val preparation = ++generation
             runCatching {
                 val protection = guard
                 if (protection == null) {
-                    if (openingGuard) return
-                    openingGuard = true
+                    // 取得中に監視が停止・再開した場合は最新の再開要求だけを引き継ぐ。
+                    val alreadyOpening = openingGuardFor != null
+                    openingGuardFor = preparation
+                    if (alreadyOpening) return
                     // 保護履歴の取得には設定プロバイダーとシステムサービスへの問い合わせが必要。
                     Thread({
                         val opened = runCatching { CrashGuard.open(context, reloading = reloading) }
-                        main.post {
-                            openingGuard = false
-                            opened.onSuccess {
-                                guard = it
-                                if (!RuntimeHealthGuard.bypassed && !Hooks.retired) prepare(context, reloading)
-                            }.onFailure(::stopHooks)
+                        val posted = main.post {
+                            val request = openingGuardFor
+                            openingGuardFor = null
+                            opened.onSuccess { openedGuard ->
+                                if (Hooks.retired || host !== context) {
+                                    optional { openedGuard.retire() }
+                                    pendingOldHooks.unhookAll()
+                                    return@onSuccess
+                                }
+                                guard = openedGuard
+                                if (generation == request && !RuntimeHealthGuard.bypassed) prepare(context, reloading)
+                            }.onFailure { error ->
+                                if (!Hooks.retired && host === context) stopHooks(error) else pendingOldHooks.unhookAll()
+                            }
+                        }
+                        if (!posted) {
+                            opened.onSuccess { optional { it.retire() } }
+                            pendingOldHooks.unhookAll()
                         }
                     }, "ArrowsBarGuardOpen").start()
                     return
                 }
                 if (!protection.allowsHooks()) {
+                    pendingOldHooks.unhookAll()
                     health?.close()
                     health = null
                     return
                 }
                 protection.arm()
-                ArrowsBarDexResolvers.prepare(context, {
-                    generation == request && !Hooks.retired && !RuntimeHealthGuard.bypassed
-                }) {
-                    runCatching {
-                        Hooks.enableRetirement()
-                        if (context.packageName == LAUNCHER) {
-                            launcher = LauncherMotion(context, loader, protection)
-                        } else {
-                            installSystemUi()
-                        }
-                    }.onFailure(::stopHooks)
+                ArrowsBarDexResolvers.prepare(
+                    context,
+                    current = { generation == preparation && !Hooks.retired && !RuntimeHealthGuard.bypassed },
+                    onAborted = { pendingOldHooks.unhookAll() },
+                ) {
+                    pendingOldHooks.unhookAfter {
+                        runCatching {
+                            Hooks.enableRetirement()
+                            if (context.packageName == LAUNCHER) {
+                                launcher = LauncherMotion(context, loader, protection)
+                            } else {
+                                installSystemUi()
+                            }
+                        }.onFailure(::stopHooks)
+                    }
                 }
             }.onFailure(::stopHooks)
         }
@@ -244,19 +312,19 @@ class HookEntry : XposedModule() {
                     val type = Reflect.findClass(name, loader).asSubclass(base)
                     val attached = type.compatibleDeclaredMethod("onAttachedToWindow")
                     check(attached.returnType == Void.TYPE && !Modifier.isStatic(attached.modifiers))
-                    owners += type
                     HookRegistry.lifecycle(attached to object : HookCallback() {
                         override fun afterHookedMethod(param: MethodHookParam) {
                             if (!param.hasThrowable()) watch(param.thisObject as View)
                         }
                     })
+                    owners += type
                 }
             }
             check(owners.isNotEmpty()) { "No status bar lifecycle found" }
             // 遅延解決とホットリロードでは接続イベントが既に終了していることがある。
             fun visit(view: View) {
                 if (owners.any { it.isInstance(view) }) watch(view)
-                else if (view is ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
+                else if (view is ViewGroup) for (i in 0 until view.childCount) view.getChildAt(i)?.let(::visit)
             }
             WindowInspector.getGlobalWindowViews().filter { it.isAttachedToWindow }.forEach(::visit)
             Hooks.log("ArrowsBar: lifecycle installed for $owners")
@@ -273,11 +341,13 @@ class HookEntry : XposedModule() {
 
         private fun teardown() {
             generation++
+            waitingForUnlock = false
+            clearUnlockWait()
+            pendingOldHooks.unhookAll()
             lifecycleDeopt?.retire()
             lifecycleDeopt = null
             bootstrapHandled.set(true)
             clearBootstrap()
-            waitingForUnlock = false
             for ((view, watch) in clockWatches.toMap()) optional { watch.detach(view) }
             clockWatches.clear()
             optional { launcher?.close() }
@@ -291,6 +361,7 @@ class HookEntry : XposedModule() {
         }
 
         fun stopHooks(error: Throwable) {
+            pendingOldHooks.unhookAll()
             if (RuntimeHealthGuard.bypassed || host == null) return
             health?.close()
             health = null
@@ -316,18 +387,14 @@ class HookEntry : XposedModule() {
             optional { NotificationIconTintAdapter.install(loader) }
             optional { NotificationIconRepair.install(loader) }
             optional { BatteryAdapter.install(loader) }
-            HookRegistry.hook(
-                ImageView::class.java,
-                "setColorFilter",
-                ColorFilter::class.java,
+            val filterChange =
                 object : HookCallback() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val current = engine ?: return
                         val view = param.thisObject as? ImageView ?: return
                         param.args[0] = current.standardFilter(view, param.args[0] as? ColorFilter)
                     }
-                },
-            )
+                }
             val tintChange: HookCallback =
                 object : HookCallback() {
                     override fun afterHookedMethod(param: MethodHookParam) {
@@ -336,17 +403,11 @@ class HookEntry : XposedModule() {
                         current.standardDrawable(view)
                     }
                 }
-            HookRegistry.hook(
-                ImageView::class.java,
-                "setImageTintList",
-                ColorStateList::class.java,
-                tintChange,
-            )
-            HookRegistry.hook(
-                ImageView::class.java,
-                "setImageDrawable",
-                Drawable::class.java,
-                tintChange,
+            val image = ImageView::class.java
+            HookRegistry.hooks(
+                image.compatibleDeclaredMethod("setColorFilter", ColorFilter::class.java) to filterChange,
+                image.compatibleDeclaredMethod("setImageTintList", ColorStateList::class.java) to tintChange,
+                image.compatibleDeclaredMethod("setImageDrawable", Drawable::class.java) to tintChange,
             )
         }
 

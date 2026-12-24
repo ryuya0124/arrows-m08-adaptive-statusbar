@@ -15,7 +15,7 @@ import java.util.WeakHashMap
 internal object NotificationIconTintAdapter {
     private const val OWNER = "com.android.systemui.statusbar.StatusBarIconView"
     private val colors = WeakHashMap<View, IconDecorTint>()
-    private var type: Class<*>? = null
+    @Volatile private var type: Class<*>? = null
     private var painting = false
 
     fun install(loader: ClassLoader?) {
@@ -82,7 +82,11 @@ internal object NotificationIconTintAdapter {
     }
 
     fun reset() {
-        colors.keys.toList().forEach { view -> runCatching { restore(view) }.onFailure(Hooks::log) }
-        type = null
+        try {
+            colors.keys.toList().forEach { view -> runCatching { restore(view) }.onFailure(Hooks::log) }
+        } finally {
+            type = null
+            colors.clear()
+        }
     }
 }

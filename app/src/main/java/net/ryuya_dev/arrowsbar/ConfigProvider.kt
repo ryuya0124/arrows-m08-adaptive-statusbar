@@ -3,15 +3,14 @@ package net.ryuya_dev.arrowsbar
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
-import android.content.SharedPreferences
 import android.content.SharedPreferences.OnSharedPreferenceChangeListener
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
+import android.os.Process
 import net.ryuya_dev.arrowsbar.hook.Hooks
-import java.util.Arrays
 import kotlin.jvm.JvmField
 
 /* 機密情報を含まない設定のみを公開し、各対象アプリには自身の保護状態の報告だけを許可する。 */
@@ -20,7 +19,8 @@ class ConfigProvider : ContentProvider() {
     private var deathRecipient: IBinder.DeathRecipient? = null
 
     private fun notifyEndpoint() {
-        context!!.contentResolver.notifyChange(URI!!.buildUpon().appendPath("motion_endpoint").build(), null)
+        val uri = URI ?: return
+        context?.contentResolver?.notifyChange(uri.buildUpon().appendPath("motion_endpoint").build(), null)
     }
 
     private fun updateEndpoint(extras: Bundle) {
@@ -54,28 +54,25 @@ class ConfigProvider : ContentProvider() {
 
     // SharedPreferences はリスナーを弱参照で保持するため、ここで強参照を維持する。
     private val changes: OnSharedPreferenceChangeListener =
-        OnSharedPreferenceChangeListener { prefs: SharedPreferences?, key: String? ->
-            getContext()!!
-                .getContentResolver()
-                .notifyChange(
-                    if (key == null) ConfigProvider.URI!!
-                    else ConfigProvider.URI!!.buildUpon().appendPath(key).build()!!,
-                    null,
-                )
+        OnSharedPreferenceChangeListener { _, key ->
+            val uri = URI ?: return@OnSharedPreferenceChangeListener
+            context?.contentResolver?.notifyChange(
+                if (key == null) uri else uri.buildUpon().appendPath(key).build(),
+                null,
+            )
         }
 
     override fun onCreate(): Boolean {
-        getContext()!!
-            .getSharedPreferences("config", 0)
-            .registerOnSharedPreferenceChangeListener(changes)
+        val app = context ?: return false
+        app.getSharedPreferences("config", 0).registerOnSharedPreferenceChangeListener(changes)
         return true
     }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        val app = context ?: return null
         if (method == VectorDiagnostics.KEY) {
             if (!callerIs("com.android.systemui") && !callerIs("com.fujitsu.mobile_phone.fjhome"))
                 throw SecurityException("Hook host required")
-            val app = context!!
             val baseline = VectorDiagnostics.baseline(app, ServerProperties.bootSession(app))
             return Bundle().apply {
                 putString(VectorDiagnostics.BASELINE, baseline?.encode())
@@ -83,7 +80,7 @@ class ConfigProvider : ContentProvider() {
             }
         }
         if (method == "config") {
-            val p = getContext()!!.getSharedPreferences("config", 0)
+            val p = app.getSharedPreferences("config", 0)
             val b = Bundle()
             for (key in
                 arrayOf<String>(
@@ -123,7 +120,9 @@ class ConfigProvider : ContentProvider() {
             )
             b.putString("algorithm", p.getString("algorithm", "robust"))
             b.putDouble("hysteresis", p.getFloat("hysteresis", .15f).toDouble())
-            b.putString("guard_reset_token", p.getString("guard_reset_token", ""))
+            val mayReadToken = Binder.getCallingUid() == Process.myUid() ||
+                callerIs("com.android.systemui") || callerIs("com.fujitsu.mobile_phone.fjhome")
+            b.putString("guard_reset_token", if (mayReadToken) p.getString("guard_reset_token", "") else "")
             return b
         }
         if (method == "motion_endpoint") {
@@ -154,23 +153,20 @@ class ConfigProvider : ContentProvider() {
             if (method == "guard_status") {
                 requireNotNull(extras) { "Guard status required" }
                 val blocked = extras.getBoolean("blocked")
-                getContext()!!
-                    .getSharedPreferences(if (system) "guard" else "guard_launcher", 0)
+                app.getSharedPreferences(if (system) "guard" else "guard_launcher", 0)
                     .edit()
                     .putBoolean("blocked", blocked)
                     .putInt("count", extras.getInt("count"))
                     .putString("cause", extras.getString("cause", ""))
                     .apply()
                 if (blocked)
-                    getContext()!!
-                        .getSharedPreferences("config", 0)
+                    app.getSharedPreferences("config", 0)
                         .edit()
                         .putBoolean("enabled", false)
                         .apply()
                 return Bundle.EMPTY
             }
-            getContext()!!
-                .getSharedPreferences("status", 0)
+            app.getSharedPreferences("status", 0)
                 .edit()
                 .putString("text", arg)
                 .putLong("time", System.currentTimeMillis())
@@ -180,10 +176,8 @@ class ConfigProvider : ContentProvider() {
         throw IllegalArgumentException(method)
     }
 
-    private fun callerIs(expected: String?): Boolean {
-        val names = getContext()!!.getPackageManager().getPackagesForUid(Binder.getCallingUid())
-        return names != null && Arrays.asList<String?>(*names).contains(expected)
-    }
+    private fun callerIs(expected: String): Boolean =
+        context?.packageManager?.getPackagesForUid(Binder.getCallingUid())?.contains(expected) == true
 
     override fun query(
         u: Uri,
