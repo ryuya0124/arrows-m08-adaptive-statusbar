@@ -23,8 +23,8 @@ android {
         applicationId = "net.ryuya_dev.arrowsbar"
         minSdk = 35
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.0.3"
+        versionCode = 8
+        versionName = "1.0.4"
 
         ndk {
             // M08 (MT6897) は 64bit arm64-v8a 専用のため不要 ABI を除外して APK を軽量化
