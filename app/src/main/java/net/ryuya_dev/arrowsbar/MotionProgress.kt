@@ -18,6 +18,10 @@ internal object MotionProgress {
     fun inFront(visible: Boolean, alpha: Float, layer: Int, previousLayer: Int) =
         visible && alpha > .01f && layer >= previousLayer
 
+    /** 座標だけを持つ通知では、既知のレイヤーを変更しない。明示的なゼロは有効。 */
+    fun mergeLayer(previousTask: Int?, previousLayer: Int, task: Int, layer: Int?): Int =
+        layer ?: if (previousTask == task) previousLayer else 0
+
     fun replaces(pendingTask: Int, pendingSource: MotionSource, pendingLayer: Int,
                  task: Int, source: MotionSource, layer: Int): Boolean {
         if (task != pendingTask && layer != pendingLayer) return layer > pendingLayer

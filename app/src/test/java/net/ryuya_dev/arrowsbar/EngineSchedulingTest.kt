@@ -59,6 +59,28 @@ class EngineSchedulingTest {
         assertTrue(limit.allow(4004, "disabled", false, false))
     }
 
+    @Test fun fiveRenderFailuresStopEvenWhenEveryCaptureSucceeded() {
+        val errors = EngineErrors()
+        repeat(5) { index ->
+            errors.captured()
+            assertEquals(index == 4, errors.failed(capturing = false))
+        }
+        errors.rendered()
+        assertFalse(errors.failed(capturing = false))
+        repeat(5) { index ->
+            errors.rendered()
+            assertEquals(index == 4, errors.failed(capturing = true))
+        }
+    }
+
+    @Test fun statusMetricsOnlyPersistOncePerMinuteOrOnStateChange() {
+        val writes = StatusPersistence()
+        assertTrue(writes.shouldWrite(0, "running"))
+        for (time in 2_000L until 60_000 step 2_000) assertFalse(writes.shouldWrite(time, "running"))
+        assertTrue(writes.shouldWrite(60_000, "running"))
+        assertTrue(writes.shouldWrite(60_001, "paused"))
+    }
+
     @Test fun settingsQueueKeepsOnlyOnePendingRequest() {
         val requests = LatestRequest()
         assertTrue(requests.reserve())

@@ -111,5 +111,8 @@ internal object VectorSafetyGate {
         }
     }
 
+    fun allowsGuardReset(state: VectorSafetyState) =
+        state == VectorSafetyState.HEALTHY || state == VectorSafetyState.NO_ROOT
+
     fun allowsHostRestart(state: VectorSafetyState) = state == VectorSafetyState.HEALTHY
 }

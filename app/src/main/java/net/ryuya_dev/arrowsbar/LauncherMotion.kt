@@ -46,6 +46,28 @@ internal fun checkEndpointTransaction(accepted: Boolean) {
     if (!accepted) throw EndpointDisconnectedException()
 }
 
+/** 新規フレームの受付と、送信済みセッションの終了通知を独立して管理する。 */
+internal class MotionDelivery {
+    @Volatile var retired = false
+        private set
+    var last: MotionFrame? = null
+        private set
+
+    fun sent(frame: MotionFrame) {
+        if (!retired) last = frame
+    }
+
+    fun retire() {
+        retired = true
+    }
+
+    fun takeEnd(now: Long): MotionFrame? {
+        val frame = last ?: return null
+        last = null
+        return frame.copy(time = now, end = true)
+    }
+}
+
 /** FjHome の変換結果だけを読み取り、対象アプリの画像や名前は送信しない。 */
 internal class LauncherMotion(
     private val context: Context,
@@ -53,15 +75,16 @@ internal class LauncherMotion(
     private val guard: CrashGuard,
 ) {
     private val main = Handler(Looper.getMainLooper())
-    private val worker = BackgroundExecutors.serial("ArrowsBarMotionConfig")
+    private val worker = BackgroundExecutors.hostSerial("ArrowsBarMotionConfig")
     private val handles = mutableListOf<HookCallback.Unhook>()
     private var deopt: AutoDeoptSession? = null
     @Volatile private var endpoint: IBinder? = null
     @Volatile private var revision = 0
     private val refreshRequest = LatestRequest()
     private val backoff = EndpointBackoff()
-    @Volatile private var retired = false
-    private var last: MotionFrame? = null
+    private val delivery = MotionDelivery()
+    private val retired get() = delivery.retired
+    private val last get() = delivery.last
     private var lastSource = MotionSource.SURFACE
     private var session = 0L
     private val surfaces = LauncherSurfaces(main, this)
@@ -141,27 +164,16 @@ internal class LauncherMotion(
                     return@post
                 }
                 if (binder !== endpoint) {
-                    disable()
+                    if (endpoint != null) disable()
                     if (binder != null) {
-                        endpoint = binder
-                        runCatching {
-                            guard.arm()
-                            val session = HookEntry.createDeoptSession(context, "arrowsbar_fjhome")
-                            deopt = session
-                            Hooks.withDeoptSession(session) {
-                                optional(::installSimulator)
-                                optional(::installTransactions)
-                                optional { surfaces.install(targetType, it) }
-                                optional { tx ->
-                                    val cards = LauncherOverview(loader, this)
-                                    tx.addHook(cards.install().rawHandle)
-                                    overview = cards
-                                }
-                                check(handles.isNotEmpty()) { "No FjHome motion path" }
-                                optional(::installGesture)
-                            }
-                            session?.scheduleCallGraph(context)
-                        }.onFailure(::fail)
+                        guard.arm(main) { result ->
+                            if (retired || RuntimeHealthGuard.bypassed || request != revision) return@arm
+                            runCatching {
+                                check(result.getOrThrow()) { "Crash protection is latched" }
+                                endpoint = binder
+                                installMotion()
+                            }.onFailure(::fail)
+                        }
                     }
                 }
                 if (retired) return@post
@@ -171,6 +183,24 @@ internal class LauncherMotion(
             }
         }
         if (!submitted) refreshRequest.started()
+    }
+
+    private fun installMotion() {
+        val session = HookEntry.createDeoptSession(context, "arrowsbar_fjhome")
+        deopt = session
+        Hooks.withDeoptSession(session) {
+            optional(::installSimulator)
+            optional(::installTransactions)
+            optional { surfaces.install(targetType, it) }
+            optional { tx ->
+                val cards = LauncherOverview(loader, this)
+                tx.addHook(cards.install().rawHandle)
+                overview = cards
+            }
+            check(handles.isNotEmpty()) { "No FjHome motion path" }
+            optional(::installGesture)
+        }
+        session?.scheduleCallGraph(context)
     }
 
     private fun optional(install: (HookTransaction) -> Unit) {
@@ -352,17 +382,21 @@ internal class LauncherMotion(
 
     /** 同じメインループの描画処理をまとめ、低優先度の二重通知を防ぐ。 */
     fun offer(id: Int, opening: Boolean, rect: RectF, alpha: Float, radius: Float,
-              source: MotionSource, layer: Int = 0) {
+              source: MotionSource, layer: Int? = null) {
         if (!connected() || id < 0 || rect.isEmpty || alpha <= .01f) return
+        val known = if (pendingTask >= 0) pendingTask else last?.taskId
+        val nextLayer = MotionProgress.mergeLayer(known, pendingLayer, id, layer)
+        // 低優先度の座標を捨てる場合も、同じタスクのレイヤー通知は反映する。
+        if (known == id) pendingLayer = nextLayer
         // 別のメッセージで同時刻に到着した下位の通知も破棄する。
         if (source == MotionSource.SURFACE && lastSource > source &&
             last?.taskId == id && last?.time == SystemClock.uptimeMillis()) return
         if (pendingTask >= 0) {
-            if (!MotionProgress.replaces(pendingTask, pendingSource, pendingLayer, id, source, layer)) return
+            if (!MotionProgress.replaces(pendingTask, pendingSource, pendingLayer, id, source, nextLayer)) return
         } else main.post(flush)
         pendingTask = id
         pendingSource = source
-        pendingLayer = layer
+        pendingLayer = nextLayer
         pendingOpening = opening
         pendingRect.set(rect)
         pendingAlpha = alpha
@@ -392,7 +426,7 @@ internal class LauncherMotion(
             remaining, pendingRadius.coerceAtLeast(0f), false)
         if (!frame.valid(display.widthPixels, display.heightPixels, now)) return
         transmit(frame)
-        last = frame
+        delivery.sent(frame)
         lastSource = pendingSource
         arm(card || touching)
     }
@@ -435,7 +469,7 @@ internal class LauncherMotion(
                     runCatching {
                         val pulse = frame.copy(time = SystemClock.uptimeMillis(), remainingMs = -1f)
                         transmit(pulse)
-                        last = pulse
+                        delivery.sent(pulse)
                         arm(true)
                     }.onFailure(::handleTransmissionFailure)
                 } else finish()
@@ -476,16 +510,15 @@ internal class LauncherMotion(
         main.removeCallbacks(flush)
         main.removeCallbacks(heartbeat)
         main.removeCallbacks(timeout)
-        val frame = last ?: return
-        last = null
-        if (!connected()) return
-        runCatching { transmit(frame.copy(time = SystemClock.uptimeMillis(), end = true)) }.onFailure {
+        val end = delivery.takeEnd(SystemClock.uptimeMillis()) ?: return
+        if (endpoint == null) return
+        runCatching { transmit(end) }.onFailure {
             if (reconnect && isEndpointDisconnect(it)) handleDisconnect() else Hooks.log(it)
         }
     }
 
     private fun disable() {
-        deopt?.retire()
+        BackgroundExecutors.host.retire(deopt)
         deopt = null
         finish(reconnect = false)
         endpoint = null
@@ -504,14 +537,14 @@ internal class LauncherMotion(
         if (!retired && !RuntimeHealthGuard.bypassed) HookEntry.stopHooks(error)
     }
 
-    fun readyForHotReload() = BackgroundExecutors.awaitIdle(worker)
-
     fun close() {
         if (retired) return
-        retired = true
+        delivery.retire()
         main.removeCallbacksAndMessages(null)
-        runCatching { context.contentResolver.unregisterContentObserver(observer) }.onFailure(Hooks::log)
-        worker.shutdownNow()
         disable()
+        BackgroundExecutors.shutdownAfter(worker) {
+            runCatching { context.contentResolver.unregisterContentObserver(observer) }.onFailure(Hooks::log)
+            main.removeCallbacksAndMessages(null)
+        }
     }
 }

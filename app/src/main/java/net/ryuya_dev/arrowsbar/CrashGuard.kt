@@ -3,6 +3,7 @@ package net.ryuya_dev.arrowsbar
 import android.app.ActivityManager
 import android.content.Context
 import android.os.Bundle
+import android.os.Handler
 import android.os.Process
 import android.os.SystemClock
 import android.os.UserManager
@@ -16,36 +17,47 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.ArrayList
 import java.util.Properties
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.ThreadFactory
-import kotlin.jvm.JvmOverloads
 import kotlin.jvm.JvmStatic
+
+/** 応答なしと通信例外を同じ失敗として扱い、保護状態を最大三回まで報告する。 */
+internal fun reportGuardStatus(
+    stopped: () -> Boolean,
+    retryDelay: () -> Unit,
+    send: () -> Any?,
+) {
+    repeat(3) { attempt ->
+        if (stopped()) return
+        try {
+            checkNotNull(send()) { "Guard status provider unavailable" }
+            return
+        } catch (error: Throwable) {
+            if (attempt == 2) Hooks.log("ArrowsBar: guard status unavailable: $error")
+            else retryDelay()
+        }
+    }
+}
 
 /** 配色フックを登録する前に、異常終了の履歴を確認する。 */
 class CrashGuard private constructor(context: Context) {
     private val context: Context
     private val file: AtomicFile
     private val generation = SystemClock.elapsedRealtimeNanos()
-    private val reports = ThreadPoolExecutor(
-        1, 1, 10, TimeUnit.SECONDS, LinkedBlockingQueue<Runnable>(),
-        ThreadFactory { task -> Thread(task, "ArrowsBarGuardReport") },
-    ).apply { allowCoreThreadTimeOut(true) }
+    private val reports = BackgroundExecutors.hostSerial("ArrowsBarGuardReport", idleMillis = 10_000)
 
     private val receiverLock = Any()
     private var unlockHandle: CancelHandle? = null
     @Volatile private var retired: Boolean = false
-
-    internal fun readyForHotReload() = BackgroundExecutors.awaitIdle(reports)
 
     internal fun retire() {
         val handle = synchronized(receiverLock) {
             retired = true
             unlockHandle.also { unlockHandle = null }
         }
-        handle?.cancel()
-        reports.shutdownNow()
+        try {
+            handle?.cancel()
+        } finally {
+            reports.shutdown()
+        }
     }
 
     private var state: CrashLoopState = CrashLoopState()
@@ -57,24 +69,30 @@ class CrashGuard private constructor(context: Context) {
         file = AtomicFile(File(device.getFilesDir(), "arrowsbar-crash-guard.properties"))
     }
 
-    @Synchronized
-    fun allowsHooks(): Boolean {
-        return !state.blocked
+    /** 状態の変更とディスクへの確定を直列化する。呼び出し元は世代を再確認してから登録する。 */
+    internal fun arm(main: Handler, done: (Result<Boolean>) -> Unit) {
+        persistence.execute {
+            if (retired) return@execute
+            val result = runCatching {
+                if (state.blocked) return@runCatching false
+                if (!armed) {
+                    state.arm(Process.myPid(), System.currentTimeMillis())
+                    try {
+                        save()
+                        armed = true
+                    } catch (error: Throwable) {
+                        state.disarm(Process.myPid())
+                        throw error
+                    }
+                }
+                true
+            }
+            main.post { if (!retired) done(result) }
+        }
     }
 
-    @Synchronized
-    @Throws(IOException::class)
-    fun arm() {
-        val pid = Process.myPid()
-        if (armed) return
-        state.arm(pid, System.currentTimeMillis())
-        save()
-        armed = true
-    }
-
-    @Synchronized
-    fun disarm() {
-        if (!armed) return
+    fun disarm() = persistence.execute {
+        if (!armed) return@execute
         armed = false
         state.disarm(Process.myPid())
         try {
@@ -89,8 +107,7 @@ class CrashGuard private constructor(context: Context) {
         }
     }
 
-    @Synchronized
-    fun initializationFailed(error: Throwable?) {
+    fun initializationFailed(error: Throwable?) = persistence.execute {
         if (armed) {
             armed = false
             state.disarm(Process.myPid())
@@ -126,11 +143,10 @@ class CrashGuard private constructor(context: Context) {
         }
         val handle = try {
             UnlockGate.whenUnlocked(context) {
-                val stopped = synchronized(receiverLock) {
+                synchronized(receiverLock) {
                     unlockHandle = null
-                    retired
+                    if (!retired) persistence.execute { if (!retired) publish() }
                 }
-                if (!stopped) publish()
             }
         } catch (error: Throwable) {
             synchronized(receiverLock) { unlockHandle = null }
@@ -144,7 +160,6 @@ class CrashGuard private constructor(context: Context) {
         if (cancelled) handle.cancel()
     }
 
-    @Synchronized
     private fun publish() {
         val result = Bundle()
         // 新規エンジンがまだなくても更新前のホーム接続を無効化する。
@@ -155,26 +170,26 @@ class CrashGuard private constructor(context: Context) {
         if (reports.isShutdown) return
         runCatching {
             reports.execute(
-                Runnable {
-                    for (attempt in 0..2) {
-                        if (retired || RuntimeHealthGuard.bypassed) return@Runnable
-                        try {
-                            ConfigProviderClient.call(context, "guard_status", null, result)
-                            return@Runnable
-                        } catch (error: Throwable) {
-                            if (attempt == 2) Hooks.log("ArrowsBar: guard status unavailable: " + error)
-                            else SystemClock.sleep(1000)
-                        }
-                    }
-                },
+                Runnable { report(context, result) { retired } },
             )
         }
     }
 
     companion object {
-        @JvmStatic
-        @JvmOverloads
-        fun open(context: Context, reloading: Boolean = false): CrashGuard {
+        private val persistence = BackgroundExecutors.hostSerial("ArrowsBarGuardStorage")
+
+        private fun report(context: Context, data: Bundle, stopped: () -> Boolean) {
+            reportGuardStatus(
+                stopped = { stopped() || RuntimeHealthGuard.bypassed },
+                retryDelay = { SystemClock.sleep(1_000) },
+            ) { ConfigProviderClient.call(context, "guard_status", null, data) }
+        }
+
+        internal fun openAsync(context: Context, reloading: Boolean, done: (Result<CrashGuard>) -> Unit) {
+            persistence.execute { done(runCatching { open(context, reloading) }) }
+        }
+
+        private fun open(context: Context, reloading: Boolean): CrashGuard {
             val guard = CrashGuard(context)
             try {
                 if (
@@ -253,18 +268,12 @@ class CrashGuard private constructor(context: Context) {
         fun failClosed(context: Context, error: Throwable?) {
             val app = context.applicationContext ?: context
             Hooks.log("ArrowsBar: guard unavailable; hooks not installed: " + error)
-            Thread(
-                    Runnable {
-                        try {
-                            val data = Bundle()
-                            data.putBoolean("blocked", true)
-                            data.putString("cause", "guard_error")
-                            ConfigProviderClient.call(app, "guard_status", null, data)
-                        } catch (ignored: Throwable) {}
-                    },
-                    "ArrowsBarGuardFailure",
-                )
-                .start()
+            persistence.execute {
+                val data = Bundle()
+                data.putBoolean("blocked", true)
+                data.putString("cause", "guard_error")
+                report(app, data) { false }
+            }
         }
     }
 }

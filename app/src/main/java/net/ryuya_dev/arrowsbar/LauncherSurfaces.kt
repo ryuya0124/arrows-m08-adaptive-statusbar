@@ -36,9 +36,12 @@ internal class LauncherSurfaces(
         }
     }
 
-    private class Transform {
-        val crop = Rect()
-        val matrix = Matrix()
+    internal class Transform {
+        private var cropValue: Rect? = null
+        private var matrixValue: Matrix? = null
+        val crop get() = cropValue ?: Rect().also { cropValue = it }
+        val matrix get() = matrixValue ?: Matrix().also { matrixValue = it }
+        var changes = 0
         var useMatrix = false
         var scaleX = 1f
         var scaleY = 1f
@@ -50,23 +53,46 @@ internal class LauncherSurfaces(
         var layer = 0
         var positioned = false
 
-        fun copyFrom(other: Transform) {
-            crop.set(other.crop)
-            useMatrix = other.useMatrix
-            if (useMatrix) matrix.set(other.matrix)
-            scaleX = other.scaleX
-            scaleY = other.scaleY
-            x = other.x
-            y = other.y
-            radius = other.radius
-            alpha = other.alpha
-            visible = other.visible
-            layer = other.layer
-            positioned = other.positioned
+        /** 適用時点の値に差分だけを重ね、別のトランザクションが更新した項目は維持する。 */
+        fun merge(change: Transform, values: FloatArray) {
+            val flags = change.changes
+            if (flags and CROP != 0) crop.set(change.crop)
+            if (flags and MATRIX != 0) {
+                useMatrix = change.useMatrix
+                if (useMatrix) matrix.set(change.matrix)
+                scaleX = change.scaleX
+                scaleY = change.scaleY
+                positioned = true
+            }
+            if (flags and POSITION != 0) {
+                x = change.x
+                y = change.y
+                if (useMatrix) {
+                    matrix.getValues(values)
+                    values[Matrix.MTRANS_X] = x
+                    values[Matrix.MTRANS_Y] = y
+                    matrix.setValues(values)
+                }
+                positioned = true
+            }
+            if (flags and RADIUS != 0) radius = change.radius
+            if (flags and ALPHA != 0) alpha = change.alpha
+            if (flags and VISIBILITY != 0) visible = change.visible
+            if (flags and LAYER != 0) layer = change.layer
+        }
+
+        companion object {
+            const val POSITION = 1
+            const val MATRIX = 2
+            const val CROP = 4
+            const val RADIUS = 8
+            const val ALPHA = 16
+            const val VISIBILITY = 32
+            const val LAYER = 64
         }
     }
 
-    /** 未適用の変更をトランザクション単位で分離し、再使用時には確定済みの状態を基準にする。 */
+    /** 再利用時は前回の変更フラグのみを消去する。 */
     private class Batch {
         val targets = ArrayList<TrackedTarget>(2)
         val changes = ArrayList<Transform>(2)
@@ -75,7 +101,7 @@ internal class LauncherSurfaces(
             if (index >= 0) return changes[index]
             if (changes.size == targets.size) changes.add(Transform())
             val change = changes[targets.size]
-            change.copyFrom(target.state)
+            change.changes = 0
             targets.add(target)
             return change
         }
@@ -183,13 +209,7 @@ internal class LauncherSurfaces(
             "setPosition" -> {
                 change.x = args[1] as Float
                 change.y = args[2] as Float
-                if (change.useMatrix) {
-                    change.matrix.getValues(values)
-                    values[Matrix.MTRANS_X] = change.x
-                    values[Matrix.MTRANS_Y] = change.y
-                    change.matrix.setValues(values)
-                }
-                change.positioned = true
+                change.changes = change.changes or Transform.POSITION
             }
             "setMatrix", "setScale" -> {
                 if (matrixObject) {
@@ -199,22 +219,36 @@ internal class LauncherSurfaces(
                     change.matrix.getValues(values)
                     change.x = values[Matrix.MTRANS_X]
                     change.y = values[Matrix.MTRANS_Y]
+                    change.changes = change.changes or Transform.POSITION
                 } else {
                     change.useMatrix = false
                     change.scaleX = args[1] as Float
                     change.scaleY = args.last() as Float
                 }
-                change.positioned = true
+                change.changes = change.changes or Transform.MATRIX
             }
             "setCrop", "setWindowCrop" -> {
                 val crop = args[1] as? Rect
                 if (crop == null) change.crop.set(0, 0, target.bounds.width(), target.bounds.height())
                 else change.crop.set(crop)
+                change.changes = change.changes or Transform.CROP
             }
-            "setCornerRadius" -> change.radius = args[1] as Float
-            "setAlpha" -> change.alpha = args[1] as Float
-            "setVisibility" -> change.visible = args[1] as Boolean
-            "setLayer" -> change.layer = args[1] as Int
+            "setCornerRadius" -> {
+                change.radius = args[1] as Float
+                change.changes = change.changes or Transform.RADIUS
+            }
+            "setAlpha" -> {
+                change.alpha = args[1] as Float
+                change.changes = change.changes or Transform.ALPHA
+            }
+            "setVisibility" -> {
+                change.visible = args[1] as Boolean
+                change.changes = change.changes or Transform.VISIBILITY
+            }
+            "setLayer" -> {
+                change.layer = args[1] as Int
+                change.changes = change.changes or Transform.LAYER
+            }
         }
     }
 
@@ -227,7 +261,7 @@ internal class LauncherSurfaces(
         for (i in batch.targets.indices) {
             val target = batch.targets[i]
             val state = target.state
-            state.copyFrom(batch.changes[i])
+            state.merge(batch.changes[i], values)
             target.lastDraw = now
             if (!state.visible || state.alpha <= .001f) {
                 if (owner.follows(target.taskId)) hidden = true

@@ -12,6 +12,24 @@ import org.junit.Test
 
 open class CrashLoopStateTest {
     @Test
+    fun guardReportsRetryNullAndExceptionsButStopOnAcknowledgement() {
+        var attempts = 0
+        var waits = 0
+        reportGuardStatus({ false }, { waits++ }) {
+            when (++attempts) {
+                1 -> null
+                2 -> throw IllegalStateException()
+                else -> Unit
+            }
+        }
+        assertEquals(3, attempts)
+        assertEquals(2, waits)
+        reportGuardStatus({ false }, { waits++ }) { attempts++; Unit }
+        assertEquals(4, attempts)
+        assertEquals(2, waits)
+    }
+
+    @Test
     @Throws(Exception::class)
     open fun thirdAbnormalExitAcrossProcessesLatchesProtection() {
         var state = CrashLoopStateTest.fresh()

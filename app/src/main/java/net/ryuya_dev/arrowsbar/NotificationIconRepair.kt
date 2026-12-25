@@ -148,8 +148,8 @@ internal object NotificationIconRepair {
                 }
                 NotificationIconStyle.MONOCHROME -> {
                     val artwork = pixels(drawable, width, height)
-                    NotificationIconMask.monochrome(artwork)
-                    Bitmap.createBitmap(artwork, width, height, Config.ARGB_8888).apply {
+                    if (!NotificationIconMask.monochrome(artwork)) null
+                    else Bitmap.createBitmap(artwork, width, height, Config.ARGB_8888).apply {
                         density = resources.displayMetrics.densityDpi
                     }
                 }

@@ -52,18 +52,6 @@ object DexFeatureCache {
     }
 
     /**
-     * キャッシュからのみ高速にバインディングを読み取る（DexKit 解析は一切実行しない）。
-     * メインスレッドをブロックせず起動時フック適用を行うために利用する。
-     */
-    fun readCachedFeature(featureId: String, target: TargetInfo): CachedEntry? {
-        val apk = target.apkPath?.let(::File)?.takeIf { it.isFile && it.canRead() } ?: return null
-        val key = buildCacheKey(featureId, apk, target)
-        memoryCache[key]?.let { return it }
-        val cacheFile = appCacheFile(target) ?: return null
-        return readDiskEntry(cacheFile, key)?.also { memoryCache[key] = it }
-    }
-
-    /**
      * 複数機能のキャッシュミス分を 1 つの [DexKitBridge] でまとめて解析・永続化する
      * （バックグラウンドスレッドからの呼び出し専用）。
      * 一時例外が発生した機能には負キャッシュを書込まず次回再試行を許可する。
@@ -85,16 +73,25 @@ object DexFeatureCache {
         }
 
         val cacheFile = appCacheFile(target)
+        val signature = buildSignature(apk, target)
+        val properties = Properties()
+        if (cacheFile != null && cacheFile.isFile) {
+            runCatching { FileInputStream(cacheFile).use { properties.load(it) } }
+                .onFailure {
+                    properties.clear()
+                    Log.w("ArrowsBarDex", "DEXKIT_CACHE_READ_FAILED file=${cacheFile.path}", it)
+                }
+        }
         val cacheKeys = LinkedHashMap<String, String>()
         val missedFeatures = ArrayList<String>()
 
         for (featureId in scanners.keys) {
-            val key = buildCacheKey(featureId, apk, target)
+            val key = "$featureId|$signature"
             cacheKeys[featureId] = key
 
             val cached =
                 memoryCache[key]
-                    ?: cacheFile?.let { readDiskEntry(it, key) }?.also { memoryCache[key] = it }
+                    ?: decodeEntry(properties.getProperty(key))?.also { memoryCache[key] = it }
 
             if (cached != null) {
                 if (cached.ready) {
@@ -153,7 +150,7 @@ object DexFeatureCache {
             }
 
         if (current() && cacheFile != null && newDiskEntries.isNotEmpty()) {
-            writeDiskEntries(cacheFile, newDiskEntries)
+            writeDiskEntries(cacheFile, properties, newDiskEntries)
         }
 
         return resolved
@@ -217,7 +214,7 @@ object DexFeatureCache {
         return File(dir, "dexkit_$sanitized.properties")
     }
 
-    private fun buildCacheKey(featureId: String, apk: File, target: TargetInfo): String {
+    private fun buildSignature(apk: File, target: TargetInfo): String {
         val fingerprint = runCatching { Build.FINGERPRINT }.getOrNull().orEmpty()
         val splitSig =
             target.splitSourceDirs
@@ -227,7 +224,7 @@ object DexFeatureCache {
                     val file = File(path)
                     if (file.isFile) "$path:${file.length()}:${file.lastModified()}" else path
                 }
-        return "$featureId|$CACHE_SCHEMA_VERSION|${BuildConfig.VERSION_CODE}|$fingerprint|${Build.VERSION.SDK_INT}|${target.hostVersionCode}|${apk.path}|${apk.length()}|${apk.lastModified()}|$splitSig"
+        return "$CACHE_SCHEMA_VERSION|${BuildConfig.VERSION_CODE}|$fingerprint|${Build.VERSION.SDK_INT}|${target.hostVersionCode}|${apk.path}|${apk.length()}|${apk.lastModified()}|$splitSig"
     }
 
     private fun encodeEntry(entry: CachedEntry): String = buildString {
@@ -251,20 +248,7 @@ object DexFeatureCache {
         return CachedEntry(ready = state == STATE_READY, bindings = bindings)
     }
 
-    private fun readDiskEntry(cacheFile: File, key: String): CachedEntry? {
-        if (!cacheFile.isFile) return null
-        return runCatching {
-                val props = Properties()
-                FileInputStream(cacheFile).use { props.load(it) }
-                decodeEntry(props.getProperty(key))
-            }
-            .onFailure { error ->
-                Log.w("ArrowsBarDex", "DEXKIT_CACHE_READ_FAILED file=${cacheFile.path}", error)
-            }
-            .getOrNull()
-    }
-
-    private fun writeDiskEntries(cacheFile: File, newEntries: Map<String, CachedEntry>) {
+    private fun writeDiskEntries(cacheFile: File, props: Properties, newEntries: Map<String, CachedEntry>) {
         val parent = cacheFile.parentFile
         if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory) return
         val lockFile = File(parent, "${cacheFile.name}.lock")
@@ -272,10 +256,6 @@ object DexFeatureCache {
                 FileOutputStream(lockFile).use { lockStream ->
                     val lock = runCatching { lockStream.channel.lock() }.getOrNull()
                     try {
-                        val props = Properties()
-                        if (cacheFile.isFile) {
-                            runCatching { FileInputStream(cacheFile).use { props.load(it) } }
-                        }
                         if (props.size + newEntries.size > MAX_CACHE_ENTRIES) {
                             props.clear()
                         }

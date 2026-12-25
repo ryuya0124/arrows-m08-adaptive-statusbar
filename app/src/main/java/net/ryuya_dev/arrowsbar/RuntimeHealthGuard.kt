@@ -144,7 +144,9 @@ internal class RuntimeHealthGuard(
         val suppressStatus get() = bypassed || pressure
     }
 
-    private val worker = ScheduledThreadPoolExecutor(1) { task -> Thread(task, "ArrowsBarHealth") }
+    private val worker = BackgroundExecutors.host.track(
+        ScheduledThreadPoolExecutor(1) { task -> Thread(task, "ArrowsBarHealth") },
+    )
     private val policy = HealthPolicy()
     private var lastStop: Boolean? = null
     private var closed = false

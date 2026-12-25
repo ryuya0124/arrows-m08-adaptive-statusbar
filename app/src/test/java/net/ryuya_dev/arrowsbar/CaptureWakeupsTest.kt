@@ -32,6 +32,23 @@ class CaptureWakeupsTest {
     }
 
     @Test
+    fun landscapeHiddenBarAndMissingTargetsWaitForTheirOwnEvent() {
+        for ((reason, event) in mapOf("rotation=1" to CapturePause.DISPLAY,
+            "barHidden=transparent" to CapturePause.BAR, "targets=0" to CapturePause.TARGETS)) {
+            val clock = Clock()
+            var calls = 0
+            val wakeups = CaptureWakeups(clock::post, clock::remove) { calls++ }
+            wakeups.afterTurn(true, true, true, false, 33, CapturePause.from(reason))
+            CapturePause.entries.filter { it != event }.forEach(wakeups::wake)
+            clock.advance(60_000)
+            assertEquals(0, calls)
+            repeat(10) { wakeups.wake(event) }
+            clock.advance(0)
+            assertEquals(1, calls)
+        }
+    }
+
+    @Test
     fun screenSleepOwnsNoTimerAndWakeKeepsTheOriginalCadence() {
         val clock = Clock()
         var visible = true

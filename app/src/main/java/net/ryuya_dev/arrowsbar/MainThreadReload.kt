@@ -6,41 +6,51 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-/** メインスレッドで停止処理を開始できない場合は更新を見送る。 */
+/** 事前確認中だけキャンセルを許可し、開始済みの処理は呼び出し元へ結果を返すまで待つ。 */
 internal object MainThreadReload {
-    fun run(main: Handler, retire: () -> Boolean): Boolean {
-        if (Looper.myLooper() === main.looper) return retire()
-        return await(main::post, 1500, retire)
+    fun run(main: Handler, prepare: () -> Boolean = { true }, retire: () -> Boolean): Boolean {
+        if (Looper.myLooper() === main.looper) return prepare() && retire()
+        return await(main::post, 1500, prepare, retire)
     }
 
-    internal fun await(post: (Runnable) -> Boolean, timeoutMs: Long, retire: () -> Boolean): Boolean {
+    internal fun await(
+        post: (Runnable) -> Boolean,
+        timeoutMs: Long,
+        prepare: () -> Boolean = { true },
+        retire: () -> Boolean,
+    ): Boolean {
         val state = AtomicInteger(WAITING)
         val complete = CountDownLatch(1)
         var result = false
         var failure: Throwable? = null
         if (!post(Runnable {
-                if (!state.compareAndSet(WAITING, RUNNING)) return@Runnable
                 try {
-                    result = retire()
+                    if (state.get() == WAITING && prepare() && state.compareAndSet(WAITING, RUNNING)) {
+                        result = retire()
+                    }
                 } catch (error: Throwable) {
                     failure = error
                 } finally {
                     complete.countDown()
                 }
             })) return false
+        var interrupted = false
         try {
-            if (!complete.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-                // 開始済みなら停止処理だけを完了させ、次世代への引き継ぎは許可しない。
-                state.compareAndSet(WAITING, CANCELLED)
-                return false
+            val done = try {
+                complete.await(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                interrupted = true
+                false
             }
-        } catch (_: InterruptedException) {
-            state.compareAndSet(WAITING, CANCELLED)
-            Thread.currentThread().interrupt()
-            return false
+            if (!done) {
+                if (state.compareAndSet(WAITING, CANCELLED)) return false
+                interrupted = BackgroundExecutors.waitUntil { complete.await(); true } || interrupted
+            }
+            failure?.let { throw it }
+            return result
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
-        failure?.let { throw it }
-        return result
     }
 
     private const val WAITING = 0

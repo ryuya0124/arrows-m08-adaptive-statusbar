@@ -9,7 +9,11 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 /** 右から左に書く文字や改行を含む文字列の描画範囲を測定する。 */
-internal object TextUnitBounds {
+internal class TextUnitBounds {
+    private val selection = Path()
+    private val horizontal = RectF()
+    private val glyph = Rect()
+
     fun measure(
         value: String,
         range: TextColorUnits.Range,
@@ -17,9 +21,6 @@ internal object TextUnitBounds {
         paint: TextPaint,
     ): Rect {
         val result = Rect()
-        val selection = Path()
-        val horizontal = RectF()
-        val glyph = Rect()
         val firstLine = layout.getLineForOffset(range.start)
         val lastLine = layout.getLineForOffset(range.end - 1)
         for (line in firstLine..lastLine) {

@@ -10,11 +10,13 @@ import android.os.Binder
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Process
+import android.os.SystemClock
 import net.ryuya_dev.arrowsbar.hook.Hooks
 import kotlin.jvm.JvmField
 
 /* 機密情報を含まない設定のみを公開し、各対象アプリには自身の保護状態の報告だけを許可する。 */
 class ConfigProvider : ContentProvider() {
+    private val persistence = StatusPersistence()
     private val endpoints = EndpointRegistry<IBinder>()
     private var deathRecipient: IBinder.DeathRecipient? = null
 
@@ -166,11 +168,17 @@ class ConfigProvider : ContentProvider() {
                         .apply()
                 return Bundle.EMPTY
             }
-            app.getSharedPreferences("status", 0)
-                .edit()
-                .putString("text", arg)
-                .putLong("time", System.currentTimeMillis())
-                .apply()
+            val status = HostStatus(arg.orEmpty(), System.currentTimeMillis(), extras?.getString("engine_state").orEmpty())
+            synchronized(persistence) {
+                latest = status
+                if (persistence.shouldWrite(SystemClock.elapsedRealtime(), status.state)) {
+                    app.getSharedPreferences("status", 0).edit()
+                        .putString("text", status.text)
+                        .putLong("time", status.time)
+                        .putString("state", status.state)
+                        .apply()
+                }
+            }
             return Bundle.EMPTY
         }
         throw IllegalArgumentException(method)
@@ -206,6 +214,15 @@ class ConfigProvider : ContentProvider() {
     }
 
     companion object {
+        @Volatile private var latest: HostStatus? = null
+
+        internal fun status(context: Context): HostStatus {
+            latest?.let { return it }
+            val saved = context.getSharedPreferences("status", Context.MODE_PRIVATE)
+            return HostStatus(saved.getString("text", "").orEmpty(), saved.getLong("time", 0),
+                saved.getString("state", "").orEmpty())
+        }
+
         @JvmField val URI: Uri? = Uri.parse("content://net.ryuya_dev.arrowsbar.config")
         internal val VECTOR_URI = URI!!.buildUpon().appendPath(VectorDiagnostics.KEY).build()
     }

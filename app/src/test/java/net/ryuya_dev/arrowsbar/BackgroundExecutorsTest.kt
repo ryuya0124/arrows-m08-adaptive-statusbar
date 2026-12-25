@@ -1,5 +1,6 @@
 package net.ryuya_dev.arrowsbar
 
+import kotlin.concurrent.thread
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -39,6 +40,46 @@ class BackgroundExecutorsTest {
             release.countDown()
             worker.shutdownNow()
         }
+    }
+
+    @Test
+    fun reloadWaitsForCleanupIncludingAnAlreadyDetachedRoot() {
+        val host = HostWorkers()
+        val release = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val completed = CountDownLatch(1)
+        val cleanup = CountDownLatch(3)
+        val workers = listOf("oldRoot", "vector", "dex").map { host.track(BackgroundExecutors.serial(it)) }
+        workers.first().execute {
+            entered.countDown()
+            release.await(3, TimeUnit.SECONDS)
+        }
+        assertTrue(entered.await(2, TimeUnit.SECONDS))
+        var obsolete = false
+        workers.first().execute { obsolete = true }
+        BackgroundExecutors.shutdownAfter(workers.first()) { cleanup.countDown() }
+        workers.drop(1).forEach { it.execute { cleanup.countDown() } }
+        host.shutdownForReload()
+        assertTrue(workers.all { it.isShutdown })
+        assertTrue(host.track(BackgroundExecutors.serial("late")).isShutdown)
+        var interrupted = false
+        val waiter = thread {
+            host.awaitShutdown()
+            interrupted = Thread.currentThread().isInterrupted
+            completed.countDown()
+        }
+        try {
+            waiter.interrupt()
+            assertFalse(completed.await(50, TimeUnit.MILLISECONDS))
+        } finally {
+            release.countDown()
+            waiter.join(3000)
+        }
+        assertFalse(waiter.isAlive)
+        assertTrue(interrupted)
+        assertTrue(workers.all { it.isTerminated })
+        assertEquals(0L, cleanup.count)
+        assertFalse(obsolete)
     }
 
     @Test

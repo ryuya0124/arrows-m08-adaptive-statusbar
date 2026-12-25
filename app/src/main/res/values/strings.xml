@@ -67,7 +67,7 @@
   <string name="guard_note">Protection stops the module after three crashes in two minutes or immediately if a module error occurs. Check the cause before resetting.</string>
   <string name="guard_blocked">Crash protection is active and this module is stopped. Check the cause before resetting protection.</string>
   <string name="guard_reset">Reset protection and reload SystemUI and FjHome</string>
-  <string name="guard_reload_note">Reloading may return to the lock screen. Root access is required.</string>
+  <string name="guard_reload_note">Scheduling a reset requires no root access. Automatic reloads require root and a healthy Vector check. Reloading may return you to the lock screen.</string>
   <string name="guard_reloaded">Reload started. When it finishes, turn on arrows Adaptive Bar in settings.</string>
   <string name="guard_reset_scheduled">Reset saved. Restart your phone or reload the selected apps manually to apply it.</string>
   <string name="guard_reload_failed">Could not save the reset request. Please try again.</string>
@@ -124,4 +124,9 @@
   <string name="about_title">About this app</string>
   <string name="frequency_hz" translatable="false">%1$d Hz</string>
   <string name="copy_status">Copy details</string>
+  <string name="guard_schedule">Schedule protection reset</string>
+  <string name="status_stopped">Stopped after repeated errors</string>
+  <string name="status_paused">Coloring paused</string>
+  <string name="status_disabled">Coloring disabled in SystemUI</string>
+  <string name="vector_controls_locked">Settings locked due to a Vector warning</string>
 </resources>

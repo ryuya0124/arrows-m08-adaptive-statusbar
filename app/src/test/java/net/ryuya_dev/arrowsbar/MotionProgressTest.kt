@@ -58,6 +58,39 @@ class MotionProgressTest {
     }
 
     @Test
+    fun simulatorGeometryKeepsTheKnownFrontLayer() {
+        val layer = MotionProgress.mergeLayer(4, 100, 4, null)
+        assertEquals(100, layer)
+        assertFalse(MotionProgress.replaces(4, MotionSource.SIMULATOR, layer, 3, MotionSource.APPLIER, 99))
+        assertEquals(0, MotionProgress.mergeLayer(4, 100, 3, null))
+        assertEquals(0, MotionProgress.mergeLayer(4, 100, 4, 0))
+    }
+
+    @Test
+    fun surfaceCommitsOnlyMergeTheModifiedProperties() {
+        val state = LauncherSurfaces.Transform()
+        val first = LauncherSurfaces.Transform().apply {
+            changes = LauncherSurfaces.Transform.ALPHA or LauncherSurfaces.Transform.LAYER
+            alpha = .45f
+            layer = 80
+        }
+        val second = LauncherSurfaces.Transform().apply {
+            changes = LauncherSurfaces.Transform.POSITION or LauncherSurfaces.Transform.RADIUS
+            x = 90f
+            radius = 15f
+        }
+        val values = FloatArray(9)
+        state.merge(first, values)
+        state.merge(second, values)
+        assertEquals(.45f, state.alpha, 0f)
+        assertEquals(80, state.layer)
+        state.merge(first, values)
+        assertEquals(90f, state.x, 0f)
+        assertEquals(15f, state.radius, 0f)
+        assertTrue(state.positioned)
+    }
+
+    @Test
     fun remainingTimeOnlyUsesRecentExpansionAndTriggersEarlyFade() {
         assertEquals(-1f, MotionProgress.remainingMs(.5f, .6f, 0), 0f)
         assertEquals(-1f, MotionProgress.remainingMs(.5f, .6f, 121), 0f)

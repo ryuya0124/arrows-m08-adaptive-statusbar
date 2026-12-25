@@ -19,6 +19,7 @@ internal class SettingsTabs(
 ) {
     val tabs = LinearLayout(context).apply { id = R.id.settings_tabs }
     private val content = FrameLayout(context)
+    private var restoring: OnGlobalLayoutListener? = null
     private val pages = ArrayList<ScrollView>()
     private val pendingScrolls = ArrayList<Int?>()
     var selectedTabPosition = 0
@@ -75,21 +76,6 @@ internal class SettingsTabs(
             setOnClickListener { show(index) }
         }
         tabs.addView(tab, LinearLayout.LayoutParams(0, -1, 1f))
-        if (restoreY > 0) {
-            scroll
-                .getViewTreeObserver()
-                .addOnGlobalLayoutListener(
-                    object : OnGlobalLayoutListener {
-                        override fun onGlobalLayout() {
-                            if (scroll.getVisibility() != View.VISIBLE || scroll.getHeight() == 0)
-                                return
-                            scroll.scrollTo(0, restoreY)
-                            pendingScrolls.set(index, null)
-                            scroll.getViewTreeObserver().removeOnGlobalLayoutListener(this)
-                        }
-                    }
-                )
-        }
         return body
     }
 
@@ -103,7 +89,14 @@ internal class SettingsTabs(
         for (i in pages.indices) out.putInt("page_scroll_" + i, pendingScrolls[i] ?: pages[i].scrollY)
     }
 
+    fun close() {
+        val listener = restoring ?: return
+        restoring = null
+        pages[selectedTabPosition].viewTreeObserver.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(listener)
+    }
+
     private fun show(index: Int) {
+        close()
         selectedTabPosition = index
         for (i in pages.indices) {
             val current = i == index
@@ -113,5 +106,17 @@ internal class SettingsTabs(
             (tab.getChildAt(0) as TextView).setTextColor(if (current) palette.primary else palette.onSurfaceVariant)
             tab.getChildAt(1).visibility = if (current) View.VISIBLE else View.INVISIBLE
         }
+        val restoreY = pendingScrolls[index] ?: return
+        val scroll = pages[index]
+        val listener = object : OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                if (restoring !== this || scroll.visibility != View.VISIBLE || scroll.height == 0) return
+                close()
+                pendingScrolls[index] = null
+                scroll.scrollTo(0, restoreY)
+            }
+        }
+        restoring = listener
+        scroll.viewTreeObserver.addOnGlobalLayoutListener(listener)
     }
 }

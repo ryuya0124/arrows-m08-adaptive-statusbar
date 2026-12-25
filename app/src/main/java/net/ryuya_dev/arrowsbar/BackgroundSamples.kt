@@ -9,6 +9,7 @@ object BackgroundSamples {
     /** 同時に参照される文字ごとに領域を分け、前回と同じ標本数なら再利用する。 */
     class Buffers {
         private val slots = ArrayList<DoubleArray>()
+        fun clear() = slots.clear()
         fun acquire(index: Int, size: Int): DoubleArray {
             while (slots.size <= index) slots.add(DoubleArray(0))
             if (slots[index].size != size) slots[index] = DoubleArray(size)

@@ -14,35 +14,39 @@ import android.view.View
 /** 端末の通知や実際のデータを使わず、配色例を描く。 */
 class ColorPreview(context: Context?) : View(context) {
     private val paint: Paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val clip: Path = Path()
+    private val clip = Path()
+    private val value = "11/04 12:34"
+    private data class Glyph(val range: TextColorUnits.Range, val left: Float, val color: Int)
+    private val labels = ArrayList<Glyph>()
+    private var scale = 0f
     internal var grouping: ColorGrouping = ColorGrouping.CHARACTERS
         set(value) {
             if (field != value) {
                 field = value
+                prepare()
                 invalidate()
             }
         }
 
     init {
+        paint.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO)
     }
 
-    override fun onDraw(canvas: Canvas) {
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        prepare()
+    }
+
+    private fun prepare() {
+        labels.clear()
         if (width <= 0 || height <= 0) return
-        super.onDraw(canvas)
         val d = minOf(resources.displayMetrics.density, width / 288f)
-        val w = getWidth().toFloat()
-        val h = getHeight().toFloat()
+        scale = d
+        val w = width.toFloat()
+        val h = height.toFloat()
         clip.reset()
         clip.addRoundRect(RectF(0f, 0f, w, h), 20 * d, 20 * d, Direction.CW)
-        canvas.save()
-        canvas.clipPath(clip)
-        canvas.drawColor(Color.WHITE)
-        paint.setColor(Color.BLACK)
-        canvas.drawRect(w * .48f, 0f, w, h, paint)
-        paint.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         paint.textSize = 22 * d
-        val value = "11/04 12:34"
         val textX = w * .48f - paint.measureText("11/04 12")
         fun samples(range: TextColorUnits.Range): DoubleArray {
             val left = textX + paint.measureText(value, 0, range.start)
@@ -51,11 +55,8 @@ class ColorPreview(context: Context?) : View(context) {
                 if (left + (right - left) * (i + .5f) / 16 < w * .48f) 1.0 else 0.0
             }
         }
-        fun draw(range: TextColorUnits.Range, color: Int) {
-            val left = textX + paint.measureText(value, 0, range.start)
-            paint.color = color
-            paint.style = Style.FILL
-            canvas.drawText(value, range.start, range.end, left, h / 2 + 8 * d, paint)
+        fun add(range: TextColorUnits.Range, color: Int) {
+            labels.add(Glyph(range, textX + paint.measureText(value, 0, range.start), color))
         }
         val ranges = TextColorUnits.ranges(value, grouping, dateAndTime = true)
         val characters = TextColorUnits.ranges(value, ColorGrouping.CHARACTERS, true)
@@ -71,17 +72,33 @@ class ColorPreview(context: Context?) : View(context) {
                         .15,
                     )
                 if (analysis.preferCharacters)
-                    glyphs.forEachIndexed { i, glyph -> draw(glyph, analysis.characterColors[i]) }
-                else draw(range, analysis.partColor)
-            } else draw(range, Contrast.choose(samples(range), 0, "robust", .15))
+                    glyphs.forEachIndexed { i, glyph -> add(glyph, analysis.characterColors[i]) }
+                else add(range, analysis.partColor)
+            } else add(range, Contrast.choose(samples(range), 0, "robust", .15))
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (width <= 0 || height <= 0) return
+        val d = scale
+        val w = width.toFloat()
+        val h = height.toFloat()
+        canvas.save()
+        canvas.clipPath(clip)
+        canvas.drawColor(Color.WHITE)
+        paint.color = Color.BLACK
+        paint.style = Style.FILL
+        canvas.drawRect(w * .48f, 0f, w, h, paint)
+        for (index in labels.indices) {
+            val glyph = labels[index]
+            paint.color = glyph.color
+            canvas.drawText(value, glyph.range.start, glyph.range.end, glyph.left, h / 2 + 8 * d, paint)
         }
         for (half in 0..1) {
             canvas.save()
             canvas.clipRect(if (half == 0) 0f else w * .48f, 0f, if (half == 0) w * .48f else w, h)
             paint.setColor(if (half == 0) Color.BLACK else Color.WHITE)
-            paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
-            paint.setTextSize(27 * d)
-            paint.setStyle(Style.FILL)
             val right: Float = w - 22 * d
             paint.setStrokeWidth(2 * d)
             paint.setStyle(Style.STROKE)

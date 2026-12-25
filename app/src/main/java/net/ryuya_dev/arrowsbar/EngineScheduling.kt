@@ -88,3 +88,44 @@ internal fun capturePauseReason(
     waitingForSurface -> "surface=waitingForOverlay"
     else -> null
 }
+
+/** 画面の向き、バーの可視性、対象の増減はそれぞれ該当するイベントで再確認する。 */
+internal enum class CapturePause {
+    DISPLAY, BAR, TARGETS;
+
+    companion object {
+        fun from(reason: String?): CapturePause? = when {
+            reason == null -> null
+            reason.startsWith("rotation=") || reason.startsWith("display=") -> DISPLAY
+            reason.startsWith("barHidden=") -> BAR
+            reason == "targets=0" -> TARGETS
+            else -> null
+        }
+    }
+}
+
+/** メインスレッドで結果の順に更新し、別の段階の成功で失敗回数を消さない。 */
+internal class EngineErrors {
+    private var capture = 0
+    private var render = 0
+
+    fun captured() { capture = 0 }
+    fun rendered() { render = 0 }
+    fun failed(capturing: Boolean): Boolean = (if (capturing) ++capture else ++render) >= 5
+}
+
+/** 詳細な計測値はメモリに残し、稼働状態の遷移と定期保存だけをディスクに反映する。 */
+internal class StatusPersistence {
+    private var lastState: String? = null
+    private var lastWrite = 0L
+
+    fun shouldWrite(now: Long, state: String): Boolean {
+        if (lastState == state && now - lastWrite < 60_000) return false
+        lastState = state
+        lastWrite = now
+        return true
+    }
+}
+
+/** スイッチの保存値や操作ロックとは独立した、ホストからの最終報告。 */
+internal data class HostStatus(val text: String, val time: Long, val state: String)

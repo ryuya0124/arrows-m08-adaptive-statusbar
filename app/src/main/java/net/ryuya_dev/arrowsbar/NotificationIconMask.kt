@@ -34,7 +34,7 @@ internal object NotificationIconMask {
         return opaque * 100 >= pixels.size * 72 && opaqueCenter >= 240 && colors.size >= 4
     }
 
-    fun monochrome(pixels: IntArray) {
+    fun monochrome(pixels: IntArray): Boolean {
         val tones = IntArray(256)
         var opaque = 0
         for (pixel in pixels) {
@@ -52,12 +52,17 @@ internal object NotificationIconMask {
         }
         val dark = percentile(8)
         val light = maxOf(percentile(94), dark + 32)
+        var visible = 0
+        var maxAlpha = 0
         for (index in pixels.indices) {
             val pixel = pixels[index]
             val tone = ((gray(pixel) - dark) * 255 / (light - dark)).coerceIn(0, 255)
             val alpha = ((pixel ushr 24) * tone + 127) / 255
+            if (alpha > 0) visible++
+            maxAlpha = maxOf(maxAlpha, alpha)
             pixels[index] = (alpha shl 24) or 0x00ffffff
         }
+        return visible > 0 && maxAlpha > 0
     }
 
     private fun gray(rgb: Int): Int =

@@ -17,6 +17,11 @@ internal object TextColorUnits {
     private val periods = ConcurrentHashMap<Locale, List<String>>()
     private val dateIds = setOf("date", "date_view", "date_text", "dateview", "status_bar_date")
 
+    fun grouping(requested: ColorGrouping, dateAndTime: Boolean, fixed: Boolean): ColorGrouping =
+        if (dateAndTime && fixed) ColorGrouping.CHARACTERS else requested
+
+    fun fixedColor(visibleIndex: Int): Int = if (visibleIndex % 2 == 0) -1 else -0x1000000
+
     fun ranges(
         value: String,
         grouping: ColorGrouping,

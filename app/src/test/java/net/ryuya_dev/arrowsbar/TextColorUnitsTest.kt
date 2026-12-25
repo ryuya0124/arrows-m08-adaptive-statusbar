@@ -11,6 +11,18 @@ class TextColorUnitsTest {
         }
 
     @Test
+    fun fixedTestAlternatesVisibleCharactersEvenInPartsMode() {
+        val value = "1 2:34"
+        for (requested in ColorGrouping.entries) {
+            val mode = TextColorUnits.grouping(requested, true, true)
+            val ranges = TextColorUnits.ranges(value, mode, true)
+            assertEquals(listOf(0, 2, 3, 4, 5), ranges.map { it.start })
+            assertEquals(listOf(-1, -0x1000000, -1, -0x1000000, -1),
+                ranges.indices.map(TextColorUnits::fixedColor))
+        }
+    }
+
+    @Test
     fun defaultAndUnknownSettingsKeepTheExistingCharacterMode() {
         assertEquals(ColorGrouping.CHARACTERS, ColorGrouping.fromPreference(null))
         assertEquals(ColorGrouping.CHARACTERS, ColorGrouping.fromPreference("future-mode"))

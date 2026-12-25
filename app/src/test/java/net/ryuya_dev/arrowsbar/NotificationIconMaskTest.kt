@@ -20,13 +20,20 @@ class NotificationIconMaskTest {
     @Test fun monochromePreservesTransparencyAndVisibleToneDifferences() {
         val pixels = intArrayOf(0x00000000, 0xff000000.toInt(), 0xff808080.toInt(), 0xffffffff.toInt(),
             0x80ffffff.toInt())
-        NotificationIconMask.monochrome(pixels)
+        assertTrue(NotificationIconMask.monochrome(pixels))
         assertEquals(0, pixels[0] ushr 24)
         assertEquals(0, pixels[1] ushr 24)
         assertTrue(pixels[2] ushr 24 in 100..160)
         assertEquals(255, pixels[3] ushr 24)
         assertEquals(128, pixels[4] ushr 24)
         assertTrue(pixels.all { it and 0xffffff == 0xffffff })
+    }
+
+    @Test fun whiteEighthPercentileKeepsTheOriginalDrawable() {
+        val pixels = IntArray(1024) { if (it < 64) 0xff000000.toInt() or (it * 0x010101) else -1 }
+        assertTrue(NotificationIconMask.needsReplacement(pixels))
+        assertFalse(NotificationIconMask.monochrome(pixels))
+        assertTrue(pixels.all { it ushr 24 == 0 })
     }
 
     @Test fun shortAcronymsAndLocalLabelsGiveReadableGlyphs() {

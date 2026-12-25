@@ -7,6 +7,8 @@ internal class CaptureWakeups(
     private val recheck: () -> Unit = {},
     private val run: () -> Unit,
 ) {
+    var paused: CapturePause? = null
+        private set
     private var closed = false
     private var waitingForWorker = false
     private val callback = Runnable { if (!closed) run() }
@@ -24,7 +26,14 @@ internal class CaptureWakeups(
         if (needed) post(retry, 1_000L) else remove(retry)
     }
 
-    fun request() = schedule(0)
+    fun request() {
+        paused = null
+        schedule(0)
+    }
+
+    fun wake(reason: CapturePause) {
+        if (paused == reason) request()
+    }
 
     fun schedule(delayMillis: Long?) {
         if (closed) return
@@ -39,9 +48,11 @@ internal class CaptureWakeups(
         enabled: Boolean,
         stopped: Boolean,
         interval: Long,
+        pause: CapturePause? = null,
     ) {
+        paused = if (available && configured && enabled && !stopped) pause else null
         val repeat = available && (!configured || (enabled && !stopped))
-        schedule(if (!repeat) null else if (!configured) 500L else interval)
+        schedule(if (!repeat || paused != null) null else if (!configured) 500L else interval)
     }
 
     fun awaitWorker() {

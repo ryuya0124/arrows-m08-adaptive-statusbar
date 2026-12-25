@@ -22,6 +22,22 @@ class MotionLifecycleTest {
         assertFalse(code.contains("inputFeatures"))
     }
 
+    @Test fun retirementStillDeliversExactlyOneEndForTheLastSentSession() {
+        val delivery = MotionDelivery()
+        val start = MotionFrame(17, 101, true, 2, false, false, 0f, 0f, 500f, 900f, 1f, -1f, 12f, false)
+        assertNull(delivery.takeEnd(100))
+        delivery.sent(start)
+        delivery.retire()
+        delivery.sent(start.copy(session = 18))
+        val end = delivery.takeEnd(102)
+        assertEquals(start.copy(time = 102, end = true), end)
+        assertNull(delivery.takeEnd(103))
+        val track = MotionTrack()
+        assertEquals(MotionTrack.Change.START, track.accept(start, 1080, 2400, 101))
+        assertEquals(MotionTrack.Change.END, track.accept(end!!, 1080, 2400, 102))
+        assertTrue(track.endDue(102L + MotionTrack.END_GRACE_MS))
+    }
+
     @Test fun retiredBinderCannotQueueAnotherFrame() {
         val target = mutableListOf<Int>()
         val relay = MotionRelay(target)
@@ -97,6 +113,34 @@ class MotionLifecycleTest {
         assertFalse(registry.update(10, null))
     }
 
+    @Test fun rootDetachOnlyClosesTheSameStillDisconnectedEngineAfterDispatch() {
+        val original = Any()
+        var current: Any? = original
+        var attached = true
+        var closes = 0
+        lateinit var next: Runnable
+        fun detach() = HookEntry.closeAfterDetach({ next = it; true }, original, { current }, { attached }) {
+            closes++
+            current = null
+        }
+        detach()
+        next.run()
+        assertEquals(0, closes)
+        detach()
+        attached = false
+        current = Any()
+        next.run()
+        assertEquals(0, closes)
+        current = original
+        attached = true
+        detach()
+        assertEquals(0, closes)
+        attached = false
+        next.run()
+        next.run()
+        assertEquals(1, closes)
+    }
+
     @Test fun timedOutReloadCannotStartLater() {
         lateinit var pending: Runnable
         var calls = 0
@@ -105,23 +149,63 @@ class MotionLifecycleTest {
         assertEquals(0, calls)
     }
 
-    @Test fun timeoutDuringRetirementRefusesHandover() {
+    @Test fun timeoutDuringPreparationPreventsRetirement() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
+        var stopped = false
         lateinit var worker: Thread
-        try {
-            val result = MainThreadReload.await({ action ->
-                worker = thread { action.run() }
-                entered.await(2, TimeUnit.SECONDS)
-            }, 5) {
-                entered.countDown()
-                release.await(2, TimeUnit.SECONDS)
-                true
+        val result = MainThreadReload.await({ action ->
+            worker = thread { action.run() }
+            entered.await(2, TimeUnit.SECONDS)
+        }, 5, prepare = {
+            entered.countDown()
+            release.await(2, TimeUnit.SECONDS)
+            true
+        }) {
+            stopped = true
+            true
+        }
+        release.countDown()
+        worker.join(2000)
+        assertFalse(worker.isAlive)
+        assertFalse(result)
+        assertFalse(stopped)
+    }
+
+    @Test fun onceStartedRetirementReturnsItsActualResultDespiteTimeoutOrInterrupt() {
+        for (interrupt in listOf(false, true)) for (expected in listOf(false, true)) {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val replied = CountDownLatch(1)
+            var answer: Boolean? = null
+            var interrupted = false
+            val caller = thread {
+                answer = MainThreadReload.await({ action ->
+                    thread { action.run() }
+                    try {
+                        entered.await(2, TimeUnit.SECONDS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        true
+                    }
+                }, 5) {
+                    entered.countDown()
+                    release.await(2, TimeUnit.SECONDS)
+                    expected
+                }
+                interrupted = Thread.currentThread().isInterrupted
+                replied.countDown()
             }
-            assertFalse(result)
-        } finally {
-            release.countDown()
-            worker.join(2000)
+            try {
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                if (interrupt) caller.interrupt()
+                assertFalse(replied.await(50, TimeUnit.MILLISECONDS))
+            } finally {
+                release.countDown()
+                caller.join(2000)
+            }
+            assertEquals(expected, answer)
+            assertEquals(interrupt, interrupted)
         }
     }
 }

@@ -66,7 +66,7 @@
   <string name="guard_note">2分間に3回の異常終了、またはモジュールの処理エラーで動作を停止します。解除前に原因を確認してください。</string>
   <string name="guard_blocked">クラッシュ保護が働き、本モジュールは停止しています。原因を確認してから保護を解除してください。</string>
   <string name="guard_reset">保護を解除してSystemUIとFjHomeを再読み込み</string>
-  <string name="guard_reload_note">再読み込みでロック画面に戻る場合があります。root権限が必要です。</string>
+  <string name="guard_reload_note">解除予約に root 権限は不要です。自動再読み込みは root 権限があり、Vector が正常な場合に限ります。ロック画面に戻ることがあります。</string>
   <string name="guard_reloaded">再読み込みを開始しました。完了したら、設定で「arrows Adaptive Bar を有効にする」をONにしてください。</string>
   <string name="guard_reset_scheduled">解除を予約しました。端末を再起動するか、対象のアプリを手動で再読み込みしてください。</string>
   <string name="guard_reload_failed">解除リクエストを保存できませんでした。もう一度お試しください。</string>
@@ -122,4 +122,9 @@
   <string name="theme_auto">自動</string>
   <string name="about_title">アプリについて</string>
   <string name="copy_status">詳細をコピー</string>
+  <string name="guard_schedule">クラッシュ保護の解除を予約</string>
+  <string name="status_stopped">エラーにより停止中</string>
+  <string name="status_paused">配色を一時停止中</string>
+  <string name="status_disabled">SystemUI で配色は無効です</string>
+  <string name="vector_controls_locked">Vector の警告により設定操作をロック中</string>
 </resources>

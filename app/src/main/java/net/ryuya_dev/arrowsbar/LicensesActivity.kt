@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.Future
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
@@ -33,6 +36,11 @@ class LicensesActivity : Activity() {
     private lateinit var entries: List<LicenseEntry>
     private var catalog: ListView? = null
     private var detail: SettingsTabs? = null
+    private val reader = BackgroundExecutors.serial("ArrowsBarLicenses")
+    private val main = Handler(Looper.getMainLooper())
+    private var loading: Future<*>? = null
+    private var request = 0L
+    private var pendingState: Bundle? = null
     private var selected: LicenseEntry? = null
     private var query = ""
     private var first = 0
@@ -92,11 +100,15 @@ class LicensesActivity : Activity() {
         outState.putInt("offset", offset)
         outState.putString("query", query)
         outState.putString("entry", selected?.id)
+        pendingState?.let { outState.putAll(it) }
         detail?.save(outState)
     }
 
     override fun onDestroy() {
         unregisterDetailBack()
+        clearDetail()
+        reader.shutdownNow()
+        main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
@@ -107,10 +119,19 @@ class LicensesActivity : Activity() {
         }
     }
 
+    private fun clearDetail() {
+        request++
+        loading?.cancel(true)
+        loading = null
+        pendingState = null
+        detail?.close()
+        detail = null
+        selected = null
+    }
+
     private fun showCatalog() {
         unregisterDetailBack()
-        selected = null
-        detail = null
+        clearDetail()
         root.removeViews(1, root.childCount - 1)
         toolbar.menu.clear()
         toolbar.setTitle(R.string.legal_title)
@@ -262,6 +283,7 @@ class LicensesActivity : Activity() {
         toolbar.menu.clear()
         rememberPosition()
         catalog = null
+        clearDetail()
         selected = item
         if (!intent.hasExtra("library") && !detailBackRegistered) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
@@ -272,10 +294,29 @@ class LicensesActivity : Activity() {
         window.insetsController?.hide(Type.ime())
         root.removeViews(1, root.childCount - 1)
         toolbar.title = item.title
+        val current = request
+        pendingState = state
+        val files = applicationContext.assets
+        loading = reader.submit {
+            val loaded = runCatching {
+                item.load { path -> files.open(path).bufferedReader().use { it.readText() } }
+            }
+            main.post {
+                if (isDestroyed || isFinishing || current != request) return@post
+                loading = null
+                pendingState = null
+                loaded.onSuccess { displayDetail(item, it, state) }.onFailure {
+                    root.addView(label(getString(R.string.legal_load_error)).apply { gravity = Gravity.CENTER })
+                }
+            }
+        }
+    }
+
+    private fun displayDetail(item: LicenseEntry, content: LicenseDetail, state: Bundle?) {
         toolbar.menu.add(android.R.string.copy).apply {
             setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
             setOnMenuItemClickListener {
-                val text = if (detail?.selectedTabPosition == 1) item.notice else item.body
+                val text = if (detail?.selectedTabPosition == 1) content.notice else content.body
                 getSystemService(ClipboardManager::class.java)?.let { clipboard ->
                     clipboard.setPrimaryClip(ClipData.newPlainText(item.title, text))
                     Toast.makeText(this@LicensesActivity, R.string.catalog_copied, Toast.LENGTH_SHORT).show()
@@ -292,11 +333,11 @@ class LicensesActivity : Activity() {
                 topMargin = dp(16)
             })
         }
-        addPage(R.string.legal_license_text, item.body)
-        if (item.notice.isBlank()) {
+        addPage(R.string.legal_license_text, content.body)
+        if (content.notice.isBlank()) {
             pages.tabs.visibility = View.GONE
         } else {
-            addPage(R.string.legal_notices, item.notice)
+            addPage(R.string.legal_notices, content.notice)
         }
         pages.restore()
     }

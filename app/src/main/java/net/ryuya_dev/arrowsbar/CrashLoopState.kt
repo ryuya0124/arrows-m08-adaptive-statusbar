@@ -58,7 +58,8 @@ class CrashLoopState {
         continuingPid?.let(::disarm)
         val effectiveModule = if (currentModuleVersion > 0) currentModuleVersion else moduleVersion
         val effectiveHost = if (hostVersion > 0L && currentHostVersion > 0L) currentHostVersion else hostVersion
-        val effectiveReset = if (requestedReset.isNotEmpty()) requestedReset else resetToken
+        // 解除予約はホスト起動時に一度だけ消費する。未取得や空白の応答では保護を解除しない。
+        val effectiveReset = requestedReset.takeIf { it.isNotBlank() } ?: resetToken
         val current = policyState()
         val (_, next) = CrashGuardPolicy.evaluateBegin(
             current = current,

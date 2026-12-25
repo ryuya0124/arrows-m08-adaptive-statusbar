@@ -117,10 +117,10 @@ class StatusBarMotion(
         java.util.List.of<StatusBarMotion.Leaf?>()
     private val nativeAreas = java.util.IdentityHashMap<View, Rect>()
     private var layoutChanged = true
-    private var collectedAt = 0L
-    private val layoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+    fun layoutChanged() {
         layoutChanged = true
     }
+
     private val origin: IntArray = IntArray(2)
     private var timing: MotionTiming? = null
     @Volatile private var opacityScheduled: Boolean = false
@@ -168,12 +168,6 @@ class StatusBarMotion(
             checkNotNull(context.getSystemService<WindowManager?>(WindowManager::class.java)) {
                 "WindowManager unavailable"
             }
-        try {
-            root.addOnLayoutChangeListener(layoutListener)
-        } catch (error: Throwable) {
-            runCatching { root.removeOnLayoutChangeListener(layoutListener) }
-            throw error
-        }
     }
 
     fun registration(): Bundle {
@@ -290,7 +284,7 @@ class StatusBarMotion(
             active = true
             colorSource = MotionPalette.Source.FROZEN
             motionChanged.accept(true)
-            collectLeaves(SystemClock.elapsedRealtime())
+            if (layoutChanged || leaves!!.any { it?.view?.isAttachedToWindow != true }) collectLeaves()
             if (leaves!!.isEmpty()) {
                 cancel("no visible status bar content")
                 return
@@ -413,18 +407,17 @@ class StatusBarMotion(
         }
     }
 
-    fun prepare(now: Long) {
+    fun prepare() {
         if (!enabled || active || closed || failed || root.getAlpha() < .99f || !root.isShown())
             return
-        if (layoutChanged || now - collectedAt >= 1000L) collectLeaves(now)
+        if (layoutChanged) collectLeaves()
         if (overlay == null && !preparingOverlay && !prepareFailed) {
             preparingOverlay = main.postDelayed(prepareOverlay, PREPARE_WINDOW_DELAY_MS)
         }
     }
 
-    private fun collectLeaves(now: Long) {
+    private fun collectLeaves() {
         layoutChanged = false
-        collectedAt = now
         nativeAreas.clear()
         root.getLocationOnScreen(origin)
         val next = ArrayList<StatusBarMotion.Leaf?>()
@@ -644,10 +637,10 @@ class StatusBarMotion(
     }
 
     fun close() {
+        if (closed) return
         closed = true
         relay.close()
         pending.set(null)
-        runCatching { root.removeOnLayoutChangeListener(layoutListener) }.onFailure(Hooks::log)
         stopObservingKeyguard()
         cancel("closed")
         main.removeCallbacks(drain)

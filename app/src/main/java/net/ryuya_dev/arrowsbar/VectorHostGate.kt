@@ -8,7 +8,7 @@ import net.ryuya_dev.arrowsbar.hook.Hooks
 
 /** 両ホストで共有する監視処理。プロバイダーとの通信や監視登録は専用スレッドに限定する。 */
 internal class VectorHostGate(private val context: Context) {
-    private val worker = BackgroundExecutors.serial("ArrowsBarVectorHost")
+    private val worker = BackgroundExecutors.hostSerial("ArrowsBarVectorHost")
     @Volatile private var snapshot: Snapshot? = null
     @Volatile private var closed = false
     private var initial: ServerGeneration? = null
@@ -55,15 +55,21 @@ internal class VectorHostGate(private val context: Context) {
         }
     }
 
-    fun allowsHotReload(): Boolean {
-        val data = snapshot ?: return false
-        if (RuntimeHealthGuard.bypassed || data.version != revision.get()) return false
+    /** 更新要求元でサーバーとデーモンを検証し、停止直前の照合に使う世代だけを返す。 */
+    fun checkedRevision(): Long? {
+        val data = snapshot ?: return null
+        if (!isCurrent(data.version)) return null
         val current = ServerProperties.read(data.initial.bootSession)
         val daemon = data.inspection?.daemon?.observed()
-        return !closed && data.version == revision.get() && VectorSafetyGate.allowsHotReload(
-            data.initial, current, data.inspection, daemon, RuntimeHealthGuard.bypassed,
-        )
+        return data.version.takeIf {
+            isCurrent(it) && VectorSafetyGate.allowsHotReload(
+                data.initial, current, data.inspection, daemon, RuntimeHealthGuard.bypassed,
+            )
+        }
     }
+
+    fun isCurrent(version: Long) = !closed && !RuntimeHealthGuard.bypassed &&
+        revision.get() == version && snapshot?.version == version
 
     private fun VectorDaemon.observed(): VectorDaemon? {
         val boot = ServerProperties.kernelBootId()
@@ -79,14 +85,12 @@ internal class VectorHostGate(private val context: Context) {
         if (closed) return
         closed = true
         snapshot = null
-        runCatching {
-            worker.execute {
-                if (registered) {
-                    registered = false
-                    runCatching { context.contentResolver.unregisterContentObserver(changes) }.getOrElse(Hooks::log)
-                }
+        BackgroundExecutors.shutdownAfter(worker) {
+            snapshot = null
+            if (registered) {
+                runCatching { context.contentResolver.unregisterContentObserver(changes) }
+                    .onSuccess { registered = false }.onFailure(Hooks::log)
             }
-        }.getOrElse(Hooks::log)
-        worker.shutdown()
+        }
     }
 }

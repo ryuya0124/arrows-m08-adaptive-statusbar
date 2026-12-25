@@ -137,8 +137,8 @@ class MainActivity : Activity() {
             !active -> R.string.master_off
             else -> R.string.enabled_note
         })
-        ui.setInteractive(colors, active)
-        adjustments?.let { ui.setInteractive(it, active) }
+        ui.setInteractive(colors, active && !blocked)
+        adjustments?.let { ui.setInteractive(it, active && !blocked) }
     }
 
     private fun openPattern() = startActivity(Intent(this, PatternActivity::class.java))
@@ -328,33 +328,40 @@ class MainActivity : Activity() {
             ui.setInteractive(informationPage, !warning)
             lastMasterState = null
         }
-        val active = !blocked && !warning && prefs.getBoolean("enabled", false)
-        updateMaster(active, blocked || warning)
+        val savedEnabled = prefs.getBoolean("enabled", false)
+        updateMaster(savedEnabled, blocked || warning)
         if (!blocked) guardResetting = false
-        val safe = !checkingVector && VectorSafetyGate.allowsHostRestart(vectorState)
-        guardResetControl.isEnabled = blocked && !guardResetting && safe
+        guardResetControl.setText(if (VectorSafetyGate.allowsHostRestart(vectorState))
+            R.string.guard_reset else R.string.guard_schedule)
+        guardResetControl.isEnabled = blocked && !guardResetting && !checkingVector &&
+            VectorSafetyGate.allowsGuardReset(vectorState)
         vectorCheck.isEnabled = !checkingVector && !warning
         vectorSummary.text = vectorMessage()
         vectorSummary.setTextColor(if (warning) ui.palette.onErrorContainer else ui.palette.onSurfaceVariant)
         vectorSummary.setBackgroundColor(if (warning) ui.palette.errorContainer else android.graphics.Color.TRANSPARENT)
         guardSummary.setText(when {
-            guardResetting && safe -> R.string.guard_reset_scheduled
+            guardResetting -> R.string.guard_reset_scheduled
             blocked -> R.string.guard_blocked
             else -> R.string.guard_note
         })
-        val latest = getSharedPreferences("status", MODE_PRIVATE)
-        val age = (System.currentTimeMillis() - latest.getLong("time", 0)) / 1000
-        statusSummary.text = when {
+        val latest = ConfigProvider.status(this)
+        val age = (System.currentTimeMillis() - latest.time) / 1000
+        val operation = when {
             blocked -> getString(R.string.status_blocked)
-            !active -> getString(R.string.master_off)
-            age in 0..14 -> getString(R.string.status_running, age)
+            !savedEnabled && !warning -> getString(R.string.master_off)
+            age !in 0..14 -> getString(R.string.status_waiting)
+            latest.state == "running" -> getString(R.string.status_running, age)
+            latest.state == "stopped" -> getString(R.string.status_stopped)
+            latest.state == "paused" -> getString(R.string.status_paused)
+            latest.state == "disabled" -> getString(R.string.status_disabled)
             else -> getString(R.string.status_waiting)
         }
+        statusSummary.text = if (warning) getString(R.string.vector_controls_locked) + "\n" + operation else operation
         // コピー中の選択範囲を定期更新で失わないようにする。
         if (details.hasSelection()) return
         details.text = when {
             blocked -> getString(R.string.guard_blocked)
-            age in 0..14 -> latest.getString("text", "").orEmpty() + "\n" + getString(R.string.updated_seconds, age)
+            age in 0..14 -> latest.text + "\n" + getString(R.string.updated_seconds, age)
             else -> getString(R.string.waiting_hook)
         }
     }
@@ -416,7 +423,8 @@ class MainActivity : Activity() {
     })
 
     private fun resetCrashGuard() {
-        if (checkingVector || !VectorSafetyGate.allowsHostRestart(vectorState)) return
+        if (checkingVector || guardResetting || !protectionBlocked() ||
+            !VectorSafetyGate.allowsGuardReset(vectorState)) return
         checkVector(reset = true)
     }
 
@@ -425,11 +433,23 @@ class MainActivity : Activity() {
         checkingVector = true
         refreshStatus()
         val app = applicationContext
+        val scheduleOnly = reset && !VectorSafetyGate.allowsHostRestart(vectorState)
+        val previousAccess = vectorAccess
         VectorDiagnostics.worker.execute {
             var saved = false
             var reloaded = false
-            var access: RootAccess? = null
+            var access: RootAccess? = if (scheduleOnly) previousAccess else null
             val result = runCatching {
+                // 予約はアプリ内の設定保存だけで完了する。非 root では再度 su を要求しない。
+                if (reset) {
+                    if (VectorInspection.decode(VectorDiagnostics.saved(app))?.state == VectorSafetyState.CONTAMINATED)
+                        return@runCatching VectorSafetyState.CONTAMINATED
+                    saved = prefs.edit()
+                        .putString("guard_reset_token", UUID.randomUUID().toString())
+                        .putBoolean("enabled", false)
+                        .commit()
+                    if (scheduleOnly) return@runCatching VectorSafetyState.NO_ROOT
+                }
                 val session = ServerProperties.bootSession(app)
                 val initial = VectorDiagnostics.baseline(app, session)
                 val verified = VectorDiagnostics.inspect(app) { access = it }
@@ -438,13 +458,11 @@ class MainActivity : Activity() {
                     initial, current, verified, verified?.daemon,
                     rootUnavailable = VectorDiagnostics.saved(app) == "$session NO_ROOT",
                 )
-                if (reset && verified != null && VectorSafetyGate.allowsHostRestart(state)) {
-                    saved = prefs.edit()
-                        .putString("guard_reset_token", UUID.randomUUID().toString())
-                        .putBoolean("enabled", false)
-                        .commit()
-                    if (saved) reloaded = VectorDiagnostics.restartHosts(app, verified) { access = it }
-                    if (saved && !reloaded) {
+                if (saved && verified != null && access == RootAccess.GRANTED &&
+                    VectorSafetyGate.allowsHostRestart(state)
+                ) {
+                    reloaded = VectorDiagnostics.restartHosts(app, verified) { access = it }
+                    if (!reloaded) {
                         val report = VectorDiagnostics.saved(app)
                         val last = VectorInspection.decode(report)
                         return@runCatching VectorSafetyGate.state(
@@ -463,10 +481,10 @@ class MainActivity : Activity() {
                 checkingVector = false
                 vectorAccess = access
                 vectorState = result
-                if (reset) guardResetting = saved && VectorSafetyGate.allowsHostRestart(result)
+                if (reset) guardResetting = saved
                 refreshStatus()
                 if (!reset) return@post
-                val message = if (!VectorSafetyGate.allowsHostRestart(result)) vectorMessage() else {
+                val message = if (result == VectorSafetyState.CONTAMINATED) vectorMessage() else {
                     withAccess(when (evaluateGuardResetOutcome(saved, reloaded)) {
                         GuardResetOutcome.RELOADED -> R.string.guard_reloaded
                         GuardResetOutcome.SCHEDULED_MANUAL_RESTART -> R.string.guard_reset_scheduled
@@ -512,6 +530,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        if (::pages.isInitialized) pages.close()
         activeDialog?.dismiss()
         activeDialog = null
         super.onDestroy()

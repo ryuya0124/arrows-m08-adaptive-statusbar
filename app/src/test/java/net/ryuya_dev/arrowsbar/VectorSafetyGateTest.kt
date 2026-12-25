@@ -18,6 +18,23 @@ class VectorSafetyGateTest {
         tripped: Boolean = false,
     ) = gate.allowsHotReload(initial, current, result, running, tripped)
 
+    @Test fun nonRootCanScheduleAResetWithoutRestartingEitherHost() {
+        assertTrue(gate.allowsGuardReset(NO_ROOT))
+        assertFalse(gate.allowsHostRestart(NO_ROOT))
+        assertTrue(gate.allowsGuardReset(HEALTHY))
+        for (state in listOf(CONTAMINATED, UNKNOWN, RESTARTED)) {
+            assertFalse(gate.allowsGuardReset(state))
+        }
+        val host = CrashLoopState().apply { stop("crash_loop", 1000) }
+        host.observe(2000, 2, " ", mutableListOf())
+        assertTrue(host.blocked)
+        host.observe(3000, 2, "scheduled", mutableListOf())
+        assertFalse(host.blocked)
+        host.stop("crash_loop", 4000)
+        host.observe(5000, 3, "scheduled", mutableListOf())
+        assertTrue(host.blocked)
+    }
+
     @Test fun firstBootAllowsNormalReloadButNotRootRestartWithoutEvidence() {
         assertEquals(UNKNOWN, gate.state(initial, initial, null, null))
         assertTrue(reload())

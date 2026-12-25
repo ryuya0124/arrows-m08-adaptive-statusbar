@@ -17,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import dev.ryuya.xposedkit.AutoDeoptSession
+import dev.ryuya.xposedkit.CallbackDeoptCacheStore
 import dev.ryuya.xposedkit.CancelHandle
 import dev.ryuya.xposedkit.FileDeoptCacheStore
 import dev.ryuya.xposedkit.PendingOldHooks
@@ -84,25 +85,34 @@ class HookEntry : XposedModule() {
         }
     }
 
-    override fun onHotReloading(param: HotReloadingParam): Boolean = MainThreadReload.run(main) {
-        if (vector?.allowsHotReload() != true) return@run false
-        val context = host ?: return@run false
-        // 初回解除の待機中は受信登録を引き継げない。実行中のワーカーは完了後に更新する。
-        if (waitingForUnlock || openingGuardFor != null || !ArrowsBarDexResolvers.readyForHotReload() ||
-            engine?.readyForHotReload() == false || guard?.readyForHotReload() == false ||
-            launcher?.readyForHotReload() == false) return@run false
-        // ワーカー待機中に世代や検査結果が変わっていないことを解除直前にも確認する。
-        if (vector?.allowsHotReload() != true) return@run false
-        if (!Hooks.stopDispatch { param.setSavedInstanceState(arrayOf(context, loader)) }) return@run false
-        vector?.close()
-        vector = null
-        health?.close()
-        health = null
-        teardown()
-        optional { guard?.retire() }
-        guard = null
-        host = null
-        true
+    override fun onHotReloading(param: HotReloadingParam): Boolean {
+        // 同期応答のため、メインスレッド自身からの要求は何も停止せずに見送る。
+        if (Looper.myLooper() === main.looper) return false
+        val gate = vector ?: return false
+        val request = generation
+        if (!ArrowsBarDexResolvers.readyForHotReload()) return false
+        val verified = gate.checkedRevision() ?: return false
+        val committed = MainThreadReload.run(main, prepare = {
+            vector === gate && gate.isCurrent(verified) && generation == request &&
+                host != null && !waitingForUnlock && openingGuardFor == null && !Hooks.retired
+        }) {
+            val context = host ?: return@run false
+            if (!Hooks.stopDispatch { param.setSavedInstanceState(arrayOf(context, loader)) }) return@run false
+            gate.close()
+            vector = null
+            health?.close()
+            health = null
+            teardown()
+            optional { guard?.retire() }
+            guard = null
+            host = null
+            moduleRef = null
+            BackgroundExecutors.host.shutdownForReload()
+            true
+        }
+        if (!committed) return false
+        BackgroundExecutors.host.awaitShutdown()
+        return true
     }
 
     override fun onHotReloaded(param: HotReloadedParam) {
@@ -148,7 +158,7 @@ class HookEntry : XposedModule() {
         @Volatile private var engine: Engine? = null
         private var launcher: LauncherMotion? = null
         private var health: RuntimeHealthGuard? = null
-        private var vector: VectorHostGate? = null
+        @Volatile private var vector: VectorHostGate? = null
         private var waitingForUnlock = false
         @Volatile private var generation = 0L
         private val bootstrap = AtomicReference<HookCallback.Unhook?>()
@@ -169,10 +179,13 @@ class HookEntry : XposedModule() {
 
         internal fun createDeoptSession(context: Context, feature: String): AutoDeoptSession? {
             val module = moduleRef ?: return null
-            val store = FileDeoptCacheStore(
-                context.createDeviceProtectedStorageContext().codeCacheDir,
-                "arrowsbar_deopt_cache.properties",
-            )
+            // ディレクトリの作成を伴う初回参照も解析ワーカーまで遅らせる。
+            val store by lazy {
+                FileDeoptCacheStore(
+                    context.createDeviceProtectedStorageContext().codeCacheDir,
+                    "arrowsbar_deopt_cache.properties",
+                )
+            }
             return AutoDeoptSession(
                 module = module,
                 loader = loader,
@@ -180,7 +193,10 @@ class HookEntry : XposedModule() {
                 moduleVersion = BuildConfig.VERSION_CODE,
                 feature = feature,
                 logTag = "ArrowsModule",
-                cacheStore = store,
+                cacheStore = CallbackDeoptCacheStore(
+                    reader = { key -> store.read(key) },
+                    writer = { key, bindings -> store.write(key, bindings) },
+                ),
                 onDiagnostic = { _, msg -> Hooks.log("ArrowsBar: deopt $msg") },
                 onError = { msg, err -> Hooks.log("ArrowsBar: deopt $msg: $err") },
             )
@@ -242,8 +258,7 @@ class HookEntry : XposedModule() {
                     openingGuardFor = preparation
                     if (alreadyOpening) return
                     // 保護履歴の取得には設定プロバイダーとシステムサービスへの問い合わせが必要。
-                    Thread({
-                        val opened = runCatching { CrashGuard.open(context, reloading = reloading) }
+                    CrashGuard.openAsync(context, reloading) { opened ->
                         val posted = main.post {
                             val request = openingGuardFor
                             openingGuardFor = null
@@ -263,30 +278,33 @@ class HookEntry : XposedModule() {
                             opened.onSuccess { optional { it.retire() } }
                             pendingOldHooks.unhookAll()
                         }
-                    }, "ArrowsBarGuardOpen").start()
+                    }
                     return
                 }
-                if (!protection.allowsHooks()) {
-                    pendingOldHooks.unhookAll()
-                    health?.close()
-                    health = null
-                    return
-                }
-                protection.arm()
-                ArrowsBarDexResolvers.prepare(
-                    context,
-                    current = { generation == preparation && !Hooks.retired && !RuntimeHealthGuard.bypassed },
-                    onAborted = { pendingOldHooks.unhookAll() },
-                ) {
-                    pendingOldHooks.unhookAfter {
-                        runCatching {
-                            Hooks.enableRetirement()
-                            if (context.packageName == LAUNCHER) {
-                                launcher = LauncherMotion(context, loader, protection)
-                            } else {
-                                installSystemUi()
-                            }
-                        }.onFailure(::stopHooks)
+                fun current() = generation == preparation && !Hooks.retired && !RuntimeHealthGuard.bypassed
+                protection.arm(main) { result ->
+                    if (!current()) return@arm
+                    val allowed = result.getOrElse { return@arm stopHooks(it) }
+                    if (!allowed) {
+                        pendingOldHooks.unhookAll()
+                        health?.close()
+                        health = null
+                        return@arm
+                    }
+                    ArrowsBarDexResolvers.prepare(
+                        context, current = ::current,
+                        onAborted = { pendingOldHooks.unhookAll() },
+                    ) {
+                        pendingOldHooks.unhookAfter {
+                            runCatching {
+                                Hooks.enableRetirement()
+                                if (context.packageName == LAUNCHER) {
+                                    launcher = LauncherMotion(context, loader, protection)
+                                } else {
+                                    installSystemUi()
+                                }
+                            }.onFailure(::stopHooks)
+                        }
                     }
                 }
             }.onFailure(::stopHooks)
@@ -297,7 +315,7 @@ class HookEntry : XposedModule() {
         }
 
         private fun installSystemUi() {
-            lifecycleDeopt?.retire()
+            BackgroundExecutors.host.retire(lifecycleDeopt)
             val session = host?.let { createDeoptSession(it, "arrowsbar_sysui_lifecycle") }
             lifecycleDeopt = session
             Hooks.withDeoptSession(session) { installLifecycleHooks() }
@@ -345,7 +363,7 @@ class HookEntry : XposedModule() {
             waitingForUnlock = false
             clearUnlockWait()
             pendingOldHooks.unhookAll()
-            lifecycleDeopt?.retire()
+            BackgroundExecutors.host.retire(lifecycleDeopt)
             lifecycleDeopt = null
             bootstrapHandled.set(true)
             clearBootstrap()
@@ -371,10 +389,21 @@ class HookEntry : XposedModule() {
             Hooks.log(error)
         }
 
-        fun enableColors() {
+        internal fun enableColors(owner: Engine, current: () -> Boolean, ready: () -> Unit) {
+            val protection = checkNotNull(guard)
+            protection.arm(main) { result ->
+                if (engine !== owner || !current() || Hooks.retired || RuntimeHealthGuard.bypassed) return@arm
+                runCatching {
+                    check(result.getOrThrow()) { "Crash protection is latched" }
+                    installColors()
+                    ready()
+                }.onFailure(::stopHooks)
+            }
+        }
+
+        private fun installColors() {
             if (HookRegistry.colorCount() != 0) return
-            guard?.arm()
-            colorDeopt?.retire()
+            BackgroundExecutors.host.retire(colorDeopt)
             val session = host?.let { createDeoptSession(it, "arrowsbar_sysui_colors") }
             colorDeopt = session
             Hooks.withDeoptSession(session) { installColorHooks() }
@@ -413,7 +442,7 @@ class HookEntry : XposedModule() {
         }
 
         fun disableColors() {
-            colorDeopt?.retire()
+            BackgroundExecutors.host.retire(colorDeopt)
             colorDeopt = null
             HookRegistry.clearColors()
             optional { NotificationIconRepair.reset() }
@@ -433,9 +462,29 @@ class HookEntry : XposedModule() {
                 engine?.close()
                 engine = null
             }
-            if (engine == null) engine = Engine(root)
+            if (engine == null && root.isAttachedToWindow) engine = Engine(root)
             engine?.availabilityChanged()
             return true
+        }
+
+        internal fun rootDetached(owner: Engine) {
+            // 切断コールバック中はまだ接続済みと判定される。再接続や世代交代を次のループで識別する。
+            closeAfterDetach(main::post, owner, { engine }, Engine::isAttached) {
+                engine = null
+                it.close()
+            }
+        }
+
+        internal fun <T : Any> closeAfterDetach(
+            post: (Runnable) -> Boolean,
+            owner: T,
+            current: () -> T?,
+            attached: (T) -> Boolean,
+            close: (T) -> Unit,
+        ) {
+            post(Runnable {
+                if (current() === owner && !attached(owner)) close(owner)
+            })
         }
 
         private class ClockWatch(view: View) : OnGlobalLayoutListener, OnAttachStateChangeListener {
@@ -462,10 +511,6 @@ class HookEntry : XposedModule() {
 
             override fun onViewDetachedFromWindow(view: View) {
                 detach(view)
-                if (engine?.isAttached() == false) {
-                    engine?.close()
-                    engine = null
-                }
             }
 
             fun detach(view: View) {

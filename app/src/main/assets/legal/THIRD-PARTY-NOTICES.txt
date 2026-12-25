@@ -6,11 +6,12 @@ Resolved release components
 
 com.google.flatbuffers:flatbuffers-java:23.5.26
 dev.rikka.ndk.thirdparty:cxx:1.2.0
+dev.ryuya.xposedkit:xposed-runtime-kit:0.2.2
 io.github.libxposed:interface:102.0.0
 io.github.libxposed:service:102.0.0
-org.jetbrains.kotlin:kotlin-stdlib:2.2.10
+org.jetbrains.kotlin:kotlin-stdlib:2.5.0
 org.jetbrains:annotations:13.0
-org.luckypray:dexkit:2.3.0
+org.luckypray:dexkit:2.3.1
 
 libxposed API 102.0.0
 Compile-only API reference; not bundled in this APK.

@@ -19,7 +19,7 @@ The minimum SDK is 35. The capture code also supports the Android 17 API. Other 
 3. After the first unlock, open the settings app and turn on the main switch. DexKit discovery can take a while on first use or after an OS update.
 4. Check for a SystemUI response on the Status tab. Switch between test backgrounds in the developer tools to check the clock and icons.
 
-Turn off the main switch to restore the original appearance. If crash protection activates, reset it on the Status tab. Automatic process reload requires root. Without root, restart the device after scheduling the reset. If you cannot open settings, disable the module in Vector and restart.
+Turn off the main switch to restore the original appearance. If crash protection activates, reset it on the Status tab. Without root, tap “Schedule protection reset” and reboot the device. Automatic reloads of SystemUI and FjHome require root and a healthy Vector check. Turn the main switch back on after the reset. If you cannot open settings, disable the module in Vector and restart.
 
 ## Features
 
